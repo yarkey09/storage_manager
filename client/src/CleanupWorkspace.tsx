@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Copy, FileImage, FolderOpen, HardDrive, RefreshCw, ScanLine, Trash2 } from 'lucide-react';
 import { api, ApiRequestError } from './api';
+import { CleanupCheckProgress, useCleanupCheck } from './cleanup-check';
 import { FileDetails, FileThumbnail, fileSize } from './CatalogWorkspace';
 import type { CleanupCategory, CleanupDeleteTarget, CleanupFile, CleanupPage } from './types';
 import { WorkspacePagination, WorkspaceState } from './workspace-ui';
@@ -73,31 +74,27 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
   const [result, setResult] = useState<CleanupPage | null>(null);
   const [selected, setSelected] = useState<CleanupFile | null>(null);
   const [deletingFile, setDeletingFile] = useState<CleanupFile | null>(null);
-  const [loading, setLoading] = useState<'cache' | 'check' | null>('cache');
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const pending = useRef<AbortController | null>(null);
-
-  useEffect(() => () => {
-    pending.current?.abort();
-    pending.current = null;
-  }, []);
+  const check = useCleanupCheck(category, nodeId, minMiB * MIB, active);
 
   const select = (next: { nodeId: string; minMiB: number }) => {
     page.current = 0;
     setSelection(next);
-    setLoading('cache');
+    setLoading(true);
     setError('');
     try { localStorage.setItem(`cubby.cleanup.${category}`, JSON.stringify(next)); } catch { /* Optional preference. */ }
   };
 
-  const readPage = useCallback(async (nextPage: number, refresh: boolean) => {
+  const readPage = useCallback(async (nextPage: number) => {
     if (pending.current) return;
     const controller = new AbortController();
     pending.current = controller;
-    setLoading(refresh ? 'check' : 'cache');
+    setLoading(true);
     setError('');
     try {
-      const next = await api.cleanup(category, nodeId, minMiB * MIB, nextPage * PAGE_SIZE, PAGE_SIZE, refresh, controller.signal);
+      const next = await api.cleanup(category, nodeId, minMiB * MIB, nextPage * PAGE_SIZE, PAGE_SIZE, controller.signal);
       if (controller.signal.aborted) return;
       page.current = Math.floor(next.offset / PAGE_SIZE);
       setResult(next);
@@ -106,14 +103,18 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
     } finally {
       if (pending.current === controller) {
         pending.current = null;
-        setLoading(null);
+        setLoading(false);
       }
     }
   }, [category, minMiB, nodeId]);
 
   useEffect(() => {
-    if (active) void readPage(page.current, false);
-  }, [active, readPage, revision]);
+    if (active) void readPage(page.current);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [active, readPage, revision, check.completedId]);
 
   if (!active) return null;
   const nodes = result?.nodes ?? [];
@@ -121,6 +122,7 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
   const missing = nodes.filter((node) => node.status !== 'indexed').length;
   const total = result?.total ?? 0;
   const checkedAt = result?.checkedAt;
+  const busy = loading || check.checking;
 
   return (
         <section aria-label={tab.name}>
@@ -135,26 +137,28 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
             <div className="cleanup-filters">
               {category === 'large' && (
                 <label className="catalog-node-filter">最小大小
-                  <select value={minMiB} disabled={!!loading} onChange={(event) => select({ nodeId, minMiB: Number(event.target.value) })}>
+                  <select value={minMiB} disabled={busy} onChange={(event) => select({ nodeId, minMiB: Number(event.target.value) })}>
                     {THRESHOLDS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                   </select>
                 </label>
               )}
               <label className="catalog-node-filter">存储节点
-                <select value={nodeId} disabled={!!loading || (!nodes.length && !nodeId)} onChange={(event) => select({ nodeId: event.target.value, minMiB })}>
+                <select value={nodeId} disabled={busy || (!nodes.length && !nodeId)} onChange={(event) => select({ nodeId: event.target.value, minMiB })}>
                   <option value="">全部节点</option>
                   {indexed.map((node) => <option key={node.id} value={node.id}>{node.nodePath || node.name}</option>)}
                   {nodeId && !indexed.some((node) => node.id === nodeId) && <option value={nodeId}>节点已不可用</option>}
                 </select>
               </label>
-              <button type="button" className="primary-button" onClick={() => void readPage(0, true)} disabled={!!loading}>
-                <RefreshCw size={16} className={loading === 'check' ? 'spin' : ''} />{loading === 'check' ? '正在检查…' : checkedAt ? '重新检查' : '开始检查'}
+              <button type="button" className="primary-button" onClick={() => { page.current = 0; void check.start(); }} disabled={busy}>
+                <RefreshCw size={16} className={check.checking ? 'spin' : ''} />{check.checking ? '正在检查…' : checkedAt ? '重新检查' : '开始检查'}
               </button>
             </div>
           </div>
-          {loading ? <WorkspaceState kind="loading" title={loading === 'check' ? '正在检查候选文件…' : '读取上次检查结果'} />
+          {check.error && !check.checking && <div className="task-error" role="alert">{check.error}</div>}
+          {check.checking ? <CleanupCheckProgress task={check.task} title="正在准备检查" />
+            : loading ? <WorkspaceState kind="loading" title="读取上次检查结果" />
             : error ? <WorkspaceState kind="error" title={error}
-              action={<button type="button" className="ghost-button" onClick={() => void readPage(page.current, false)}>读取上次结果</button>} />
+              action={<button type="button" className="ghost-button" onClick={() => void readPage(page.current)}>读取上次结果</button>} />
             : !checkedAt ? <WorkspaceState icon={Icon} title="尚未检查" />
             : !result?.files.length ? <WorkspaceState icon={Icon} title="没有找到符合条件的文件" />
             : (
@@ -181,7 +185,7 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
                   </table>
                 </div>
                 <WorkspacePagination label="候选文件分页" page={page.current} count={Math.ceil(total / PAGE_SIZE)}
-                  onChange={(next) => void readPage(next, false)} />
+                  onChange={(next) => void readPage(next)} />
               </>
             )}
           {selected && <FileDetails file={selected} nodeName={selected.nodePath || selected.nodeId} onClose={() => setSelected(null)} />}

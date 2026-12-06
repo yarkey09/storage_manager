@@ -1828,20 +1828,22 @@ code {
   font-size: 8px;
 }
 
-.task-table { min-width: 710px; }
-.task-table th:nth-child(1) { width: 21%; }
-.task-table th:nth-child(2) { width: 23%; }
-.task-table th:nth-child(3) { width: 25%; }
-.task-table th:nth-child(4) { width: 13%; }
+.task-table { min-width: 800px; }
+.task-table th:nth-child(1) { width: 18%; }
+.task-table th:nth-child(2) { width: 21%; }
+.task-table th:nth-child(3) { width: 22%; }
+.task-table th:nth-child(4) { width: 11%; }
 .task-table th:nth-child(5) { width: 12%; }
-.task-table th:nth-child(6) { width: 6%; }
+.task-table th:nth-child(6) { width: 11%; }
+.task-table th:nth-child(7) { width: 5%; }
 .task-table td { height: 58px; }
 .task-table td:last-child { padding-inline: 4px; }
 .background-tasks td strong { font-size: 13px; }
 .background-tasks .task-subline { margin-top: 3px; color: var(--muted); overflow-wrap: anywhere; }
 .background-tasks .task-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .background-tasks .task-error { color: #9a3e30; }
-.background-tasks .task-count, .background-tasks time { font-variant-numeric: tabular-nums; }
+.background-tasks .task-count, .background-tasks .task-execution, .background-tasks time { font-variant-numeric: tabular-nums; }
+.background-tasks .task-execution { white-space: nowrap; }
 .background-tasks .status-chip { white-space: nowrap; }
 .background-tasks .state-partial, .background-tasks .state-interrupted { --state-color: var(--warning); }
 .background-tasks progress { display: block; width: min(100%, 140px); height: 5px; margin-top: 5px; accent-color: var(--blue); }

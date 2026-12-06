@@ -72,6 +72,7 @@ import { api, ApiRequestError, catalogThumbnailUrl, nodeThumbnailUrl } from './a
 import { AuthorizationWorkspace } from './AuthorizationWorkspace';
 import { CatalogWorkspace, FileDetails } from './CatalogWorkspace';
 import { CleanupDeleteButton, CleanupDeleteDialog, CleanupRevealButton, CleanupWorkspace, type CleanupTab } from './CleanupWorkspace';
+import { cleanupCategoryNames, CleanupCheckProgress, useCleanupCheck } from './cleanup-check';
 import { WorkspacePagination, WorkspaceState } from './workspace-ui';
 import { GraphNodeSearch } from './GraphNodeSearch';
 import { MediaTagsWorkspace } from './MediaTagsWorkspace';
@@ -187,13 +188,13 @@ function ProviderIcon({ type, size = 18 }: { type: NodeType; size?: number }) {
 
 const providerNames: Record<NodeType, string> = { folder: '文件夹', baidu: '百度网盘', photos: '系统图库' };
 
-type ListingStats = { files: number; imageFiles: number; videoFiles: number; mediaBytes: number };
+type ListingStats = { files: number; imageFiles: number; videoFiles: number; mediaBytes: number; analysisEligibleFiles: number };
 
 function nodeMediaState(index: NodeStatus['indexStats'], listing?: ListingStats) {
   if (index?.mediaFiles != null && index.analyzedFiles != null) {
-    return { kind: 'saved' as const, mediaCount: index.mediaFiles, analyzed: index.analyzedFiles };
+    return { kind: 'saved' as const, mediaCount: index.analysisEligibleFiles ?? index.mediaFiles, analyzed: index.analyzedFiles };
   }
-  if (listing) return { kind: 'listed' as const, mediaCount: listing.imageFiles + listing.videoFiles };
+  if (listing) return { kind: 'listed' as const, mediaCount: listing.analysisEligibleFiles };
   return { kind: 'unknown' as const };
 }
 
@@ -231,6 +232,8 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
   const labels = { running: '执行中', pending: '等待中', failed: '失败', partial: '部分完成', interrupted: '已中断' };
   for (const task of tasks) {
     if (task.state === 'completed' || task.state === 'draft' || task.state === 'cancelled') continue;
+    if (task.type === 'media_analysis' && media.kind === 'saved' && media.analyzed >= media.mediaCount
+      && task.state !== 'running' && task.state !== 'pending') continue;
     const name = task.mediaType === 'image' ? '分析图片（CLIP 与标签）'
       : task.mediaType === 'video' ? '分析视频（CLIP 与标签）'
         : isInventoryTask(task) ? inventoryName : taskTitles[task.type];
@@ -269,7 +272,7 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
   };
   return {
     tone: 'completed', text: '任务完成',
-    detail: '当前图片和视频均已分析。',
+    detail: '当前可分析的图片和视频均已分析。',
   };
 }
 
@@ -428,7 +431,7 @@ function StorageNode({ data, selected }: NodeProps<CanvasNode>) {
   const analysisProgress = media.kind === 'saved' ? `${number(media.analyzed)} / ${number(media.mediaCount)}`
     : media.kind === 'listed' ? (media.mediaCount === 0 ? '0 / 0' : `— / ${number(media.mediaCount)}`)
       : !node.enabled ? '节点已停用' : inventoryError ? '清单不可用' : inventoryWaiting ? '等待目录统计' : '未获取目录统计';
-  const analysisHint = media.kind === 'saved' ? `已分析 ${number(media.analyzed)} 个，图片与视频共 ${number(media.mediaCount)} 个`
+  const analysisHint = media.kind === 'saved' ? `已分析 ${number(media.analyzed)} 个，共 ${number(media.mediaCount)} 个可分析文件（超过 300 MB 的文件不计入）`
     : media.kind === 'listed' ? (media.mediaCount === 0 ? '当前目录没有可分析的图片或视频。' : '目录已读取，保存清单后可确认已分析数量。')
       : undefined;
   const role = { source: '仅发出', sink: '仅接收', both: '可收发' }[node.role];
@@ -637,7 +640,6 @@ function App() {
   const [backgroundTaskRefresh, setBackgroundTaskRefresh] = useState(0);
   const [duplicateResult, setDuplicateResult] = useState<DuplicateCheckResult | null>(null);
   const [duplicateMediaType, setDuplicateMediaType] = useState<CatalogMediaType | null>(null);
-  const [duplicateChecking, setDuplicateChecking] = useState(false);
   const [duplicateNodeId, setDuplicateNodeId] = useState(() => {
     try { return localStorage.getItem('cubby.duplicateNodeId') || ''; } catch { return ''; }
   });
@@ -833,7 +835,7 @@ function App() {
   }, [inventoryTaskVersion]);
   const selectedInventoryVersion = selectedTree
     ? [selectedTree.state, selectedIndexStats?.files, selectedIndexStats?.bytes,
-      selectedIndexStats?.fingerprintedFiles, selectedIndexStats?.analyzedFiles,
+      selectedIndexStats?.fingerprintedFiles, selectedIndexStats?.analyzedFiles, selectedIndexStats?.analysisEligibleFiles,
       selectedPublish?.id, selectedPublish?.state, inventoryTaskVersion].join(':')
     : [selectedPublish?.id, selectedPublish?.state, inventoryTaskVersion].join(':');
   useEffect(() => {
@@ -907,7 +909,7 @@ function App() {
     if (content.path !== content.root || content.start !== 0 || content.cached) return;
     let stats: ListingStats | undefined;
     if (content.nextStart === null) {
-      stats = { files: 0, imageFiles: 0, videoFiles: 0, mediaBytes: 0 };
+      stats = { files: 0, imageFiles: 0, videoFiles: 0, mediaBytes: 0, analysisEligibleFiles: 0 };
       for (const entry of content.entries) {
         if (entry.kind !== 'file') continue;
         stats.files++;
@@ -915,6 +917,7 @@ function App() {
         else if (entry.mediaType === 'video') stats.videoFiles++;
         else continue;
         stats.mediaBytes += entry.size;
+        if (entry.analysisEligible !== false) stats.analysisEligibleFiles++;
       }
     }
     setListingStats((current) => ({ ...current, [content.nodeId]: stats }));
@@ -1508,7 +1511,6 @@ function App() {
             }}>
               <DuplicateWorkspace
                 result={duplicateResult}
-                checking={duplicateChecking}
                 nodeId={duplicateNodeId}
                 mediaType={duplicateMediaType}
                 onMediaTypeChange={setDuplicateMediaType}
@@ -1518,15 +1520,6 @@ function App() {
                   setDuplicateResult(null);
                   try { localStorage.setItem('cubby.duplicateNodeId', id); } catch { /* Storage is optional. */ }
                 }}
-                onRefresh={() => run(async () => {
-                  setDuplicateChecking(true);
-                  try {
-                    setDuplicateResult(await api.refreshDuplicates(duplicateNodeId, duplicateMediaType));
-                  } finally {
-                    setDuplicateChecking(false);
-                    setBackgroundTaskRefresh((value) => value + 1);
-                  }
-                }, '重复文件检查已完成')}
                 onPage={(snapshot, offset) => run(async () => {
                   try {
                     setDuplicateResult(await api.duplicatePage(snapshot, offset, duplicateMediaType));
@@ -2064,7 +2057,7 @@ function NodeInspector({
     || analysisTaskActive || Object.values(analyses).some((analysis) => analysis?.state === 'running');
   const pendingTypes = new Set(database?.pendingMediaTypes);
 
-  const loadFilePanel = useCallback(async (path?: string, starts = [0], save = true, cached = false) => {
+  const loadFilePanel = useCallback(async (path?: string, starts = [0], save = false, cached = false) => {
     const request = ++panelRequest.current;
     const isCurrent = () => panelRequest.current === request;
     setPanelLoading(true);
@@ -2251,7 +2244,7 @@ function NodeInspector({
               onClick={() => void loadFilePanel(parentPath || undefined)}
             ><ChevronLeft size={16} /></button>
             <code title={content?.path || content?.root}>{photos ? '系统图库' : content?.path || content?.root || '根目录'}</code>
-            <button className="icon-button" title="刷新目录、文件清单与媒体分析结果" disabled={panelLoading} onClick={() => void loadFilePanel(content?.path)}>
+            <button className="icon-button" title="刷新目录并保存清单变更" disabled={panelLoading} onClick={() => void loadFilePanel(content?.path, [0], true)}>
               <RefreshCw size={15} className={panelLoading ? 'spin' : ''} />
             </button>
           </div>
@@ -2261,7 +2254,7 @@ function NodeInspector({
             {inventory.error && <small>{inventory.error}</small>}
           </div>}
           {pageTask && ['pending', 'running'].includes(pageTask.state) && (
-            <div className="index-analysis" role="status"><strong>正在保存目录清单{pageTask.progress ? ` · ${pageTask.progress.done} 项` : ''}</strong></div>
+            <div className="index-analysis" role="status"><strong>{pageTask.phase || '正在保存目录清单'}{pageTask.progress ? ` · ${pageTask.progress.done} 项` : ''}</strong></div>
           )}
           {pageTaskError && (
             <div className="panel-message is-error" role="alert"><AlertCircle size={17} /><span>清单保存失败：{pageTaskError}</span></div>
@@ -2301,7 +2294,7 @@ function NodeInspector({
                 {(['image', 'video'] as const).map((mediaType) => (
                 <button key={mediaType}
                   className="secondary-button"
-                  title={photos ? undefined : '只分析节点根目录中的直属文件'}
+                  title={photos ? '超过 300 MB 的文件不分析' : '只分析当前目录中不超过 300 MB 的文件'}
                   disabled={working || analyzing || !analysisApiReady || !database.exists || status?.state !== 'ready'
                     || !pendingTypes.has(mediaType)}
                   onClick={() => startAnalysis(mediaType, false)}
@@ -2332,13 +2325,14 @@ function NodeInspector({
                 <div className="index-analysis" key={mediaType}>
                   <div className="index-analysis-status" role="status">
                     <strong>{active ? ({
+                      waiting: '等待分析名额',
                       downloading: photos ? '正在读取系统图库媒体' : mediaType === 'image' ? '正在下载图片预览' : '正在下载视频',
                       analyzing: `正在分析${label}`,
                       publishing: '分析结果已保存，正在回传数据库',
                     }[analysis.phase || 'analyzing']) : `${label}分析${analysis.state === 'interrupted' ? '已中断' : '结束'}`}</strong>
-                    <span>{analysis.succeeded} 成功 · {analysis.failures.length} 失败 / {analysis.total} 项</span>
+                    {analysis.phase !== 'waiting' && <span>{analysis.succeeded} 成功 · {analysis.failures.length} 失败 / {analysis.total} 项</span>}
                   </div>
-                  {active && <progress aria-label={`${label}分析进度`} max={Math.max(1, analysis.total)} value={analysis.succeeded + analysis.failures.length} />}
+                  {active && analysis.phase !== 'waiting' && <progress aria-label={`${label}分析进度`} max={Math.max(1, analysis.total)} value={analysis.succeeded + analysis.failures.length} />}
                   {analysis.current && <small title={analysis.current}>{analysis.current.split(/[\\/]/).pop()}</small>}
                   {analysis.error && <small>{analysis.error}</small>}
                   {analysis.failures.length > 0 && (
@@ -2498,6 +2492,7 @@ const taskTitles: Record<BackgroundTask['type'], string> = {
   inventory: '扫描本地文件',
   fingerprint: '获取或计算 MD5',
   duplicates: '扫描重复文件',
+  cleanup: '存储清理检查',
   media_analysis: '计算 CLIP 与智能分类',
   publish: '回传节点数据库',
   restore: '检查网盘数据库副本',
@@ -2558,7 +2553,7 @@ function BackgroundTaskWorkspace({
       {visible.length ? (
         <div className="ui-table-surface">
           <table className="ui-table task-table">
-            <thead><tr><th>任务</th><th>对象</th><th>进度</th><th>状态</th><th>更新时间</th><th aria-label="操作" /></tr></thead>
+            <thead><tr><th>任务</th><th>对象</th><th>进度</th><th>状态</th><th>进程 / 线程</th><th>更新时间</th><th aria-label="操作" /></tr></thead>
             <tbody>
               {visible.map((task) => {
                 const progress = task.progress;
@@ -2567,7 +2562,9 @@ function BackgroundTaskWorkspace({
                 <tr key={task.id}>
                   <td>
                     <strong>{task.type === 'media_analysis' && task.mediaType
-                      ? `计算${task.mediaType === 'image' ? '图片' : '视频'} CLIP 与标签` : taskTitles[task.type]}</strong>
+                      ? `计算${task.mediaType === 'image' ? '图片' : '视频'} CLIP 与标签`
+                      : task.cleanupCategory ? `检查${cleanupCategoryNames[task.cleanupCategory]}` : taskTitles[task.type]}</strong>
+                    {task.minBytes != null && <div className="task-subline">最小 {formatBytes(task.minBytes)}</div>}
                     {task.mediaType && <div className="task-subline">{task.mediaType === 'image' ? '图片' : '视频'}</div>}
                     {task.type === 'transfer' && active && <div className="task-subline">手动状态</div>}
                   </td>
@@ -2590,6 +2587,16 @@ function BackgroundTaskWorkspace({
                     {!progress && !task.phase && !task.error && <span className="task-subline">—</span>}
                   </td>
                   <td><span className={`status-chip state-${task.state}`}><i />{stateLabel(task.state)}</span></td>
+                  <td className="task-execution">
+                    {task.execution ? <>
+                      <div title="Calculate 服务的进程 ID">PID {task.execution.processId}</div>
+                      <div title="Node.js 线程 ID，0 表示主线程">Node 线程 {task.execution.threadId}</div>
+                      {task.clipExecution && <div className="task-subline" title="最近执行该任务的 CLIP 子进程及其系统线程">
+                        <div>CLIP PID {task.clipExecution.processId}</div>
+                        <div>CLIP 线程 {task.clipExecution.threadId ?? '—'}</div>
+                      </div>}
+                    </> : <span title="未记录执行信息">—</span>}
+                  </td>
                   <td><time dateTime={task.updatedAt}>{formatTime(task.updatedAt)}</time></td>
                   <td className="row-actions">
                     {task.type === 'transfer' && active && (
@@ -2618,30 +2625,28 @@ function BackgroundTaskWorkspace({
 
 function DuplicateWorkspace({
   result: latestResult,
-  checking,
   nodeId,
   mediaType,
   onMediaTypeChange,
   onCached,
   onNodeChange,
-  onRefresh,
   onPage,
   onCleaned,
   working,
 }: {
   result: DuplicateCheckResult | null;
-  checking: boolean;
   nodeId: string;
   mediaType: CatalogMediaType | null;
   onMediaTypeChange: (type: CatalogMediaType | null) => void;
   onCached: (page: DuplicateCheckResult | null) => void;
   onNodeChange: (id: string) => void;
-  onRefresh: () => void;
   onPage: (snapshot: string, offset: number) => void;
   onCleaned: (page: DuplicateCheckResult | null, deletedCount: number) => void;
   working: boolean;
 }) {
   const result = (latestResult?.nodeId ?? '') === nodeId && (latestResult?.mediaType ?? null) === mediaType ? latestResult : null;
+  const check = useCleanupCheck('duplicates', nodeId, 1);
+  const checking = check.checking;
   const list = useRef<HTMLDivElement>(null);
   const [nodes, setNodes] = useState<DuplicateNode[] | null>(null);
   const [nodesError, setNodesError] = useState(false);
@@ -2680,7 +2685,7 @@ function DuplicateWorkspace({
       if (!controller.signal.aborted) setCacheState('error');
     });
     return () => controller.abort();
-  }, [nodeId, mediaType, onCached, cacheRetry]);
+  }, [nodeId, mediaType, onCached, cacheRetry, check.completedId]);
   const readingCache = cacheState === 'loading';
   const nodeMissing = !!nodeId && nodes !== null && !nodes.some(({ id }) => id === nodeId);
   return (
@@ -2693,7 +2698,7 @@ function DuplicateWorkspace({
         </div>
         <div className="cleanup-filters">
           <label className="catalog-node-filter">存储节点
-            <select value={nodeId} disabled={working || (!nodes?.length && !nodeId)}
+            <select value={nodeId} disabled={working || checking || (!nodes?.length && !nodeId)}
               onChange={(event) => onNodeChange(event.target.value)}>
               <option value="">全部节点</option>
               {nodes?.map((node) => <option key={node.id} value={node.id}>{node.nodePath || node.name}</option>)}
@@ -2709,8 +2714,8 @@ function DuplicateWorkspace({
               <option value="other">其他文件</option>
             </select>
           </label>
-          <button type="button" className="primary-button" onClick={onRefresh}
-            disabled={working || readingCache || nodeMissing || (!!nodeId && !nodes)}>
+          <button type="button" className="primary-button" onClick={() => void check.start()}
+            disabled={working || checking || readingCache || nodeMissing || (!!nodeId && !nodes)}>
             <RefreshCw size={16} className={checking ? 'spin' : ''} />{checking ? '正在检查…' : result ? '重新检查' : '开始检查'}
           </button>
         </div>
@@ -2722,7 +2727,8 @@ function DuplicateWorkspace({
         <div><span>重复文件</span><strong>{result.totalFiles.toLocaleString('zh-CN')}</strong></div>
         <div><span>可审查空间</span><strong>{formatBytes(result.reclaimable)}</strong></div>
       </div>}
-      {checking ? <DuplicateCheckProgress nodeId={nodeId} /> : result?.groups.length ? (
+      {check.error && !checking && <div className="task-error" role="alert">{check.error}</div>}
+      {checking ? <CleanupCheckProgress task={check.task} title="统计可检查文件" /> : result?.groups.length ? (
         <div className="duplicate-list" ref={list}>
           <DuplicatePagination label="顶部重复组分页" offset={result.offset} total={result.totalGroups} pageSize={result.pageSize}
             pending={working || readingCache} onPage={(offset) => onPage(result.snapshotId, offset)} />
@@ -2765,33 +2771,6 @@ function DuplicateWorkspace({
           }} />
       )}
     </div>
-  );
-}
-
-function DuplicateCheckProgress({ nodeId }: { nodeId: string }) {
-  const [task, setTask] = useState<Pick<BackgroundTask, 'nodeId' | 'phase' | 'progress'> | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const read = async () => {
-      try {
-        const { task: current } = await api.duplicateProgress(controller.signal);
-        if (!controller.signal.aborted && current?.nodeId === (nodeId || null)) setTask(current);
-      } catch { /* The pending check still owns its result; retry the progress read. */ }
-      finally {
-        if (!controller.signal.aborted) timer = setTimeout(read, 500);
-      }
-    };
-    void read();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [nodeId]);
-  const { done, total } = task?.progress ?? { done: 0, total: null };
-  const detail = total == null ? undefined : `${done.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 个文件`;
-  return (
-    <WorkspaceState kind="loading" title={task?.phase || '统计可检查文件'} detail={detail}
-      action={total != null && total > 0
-        ? <progress className="duplicate-check-progress" aria-label="重复文件检查进度" value={done} max={total} />
-        : undefined} />
   );
 }
 

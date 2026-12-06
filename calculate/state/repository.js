@@ -2,6 +2,7 @@ import { chmod, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GRAPH_ERROR_CODES, graphError } from '../core/errors.js';
+import { MAX_MEDIA_ANALYSIS_BYTES } from '../core/media-analysis.js';
 import { DEFAULT_NODE_TYPES } from '../graph/node-graph.js';
 import { MACOS_VOLUME_METADATA_NAMES } from '../../node/folder/index.js';
 
@@ -28,7 +29,9 @@ function indexedFileStats(db, nodeId, rootPath) {
       COUNT(CASE WHEN f.media_type = 'video' THEN 1 END) AS videoFiles,
       COUNT(CASE WHEN f.media_type IN ('image', 'video') THEN 1 END) AS mediaFiles,
       COALESCE(SUM(CASE WHEN f.media_type IN ('image', 'video') THEN f.size END), 0) AS mediaBytes,
-      COUNT(CASE WHEN f.media_type IN ('image', 'video') AND EXISTS (
+      COUNT(CASE WHEN f.media_type IN ('image', 'video') AND f.size <= ${MAX_MEDIA_ANALYSIS_BYTES} THEN 1 END)
+        AS analysisEligibleFiles,
+      COUNT(CASE WHEN f.media_type IN ('image', 'video') AND f.size <= ${MAX_MEDIA_ANALYSIS_BYTES} AND EXISTS (
         SELECT 1 FROM media_embeddings e
         LEFT JOIN embedding_models m ON m.model_id = e.model_id
         WHERE e.file_id = f.id AND COALESCE(m.algorithm, 'clip') = 'clip'
@@ -326,6 +329,10 @@ export class CalculateRepository {
             file_size = json_extract(group_json, '$.size');
         `);
       }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS duplicate_cache_groups_reclaimable
+          ON duplicate_cache_groups(scope, ((file_count - 1) * file_size) DESC, position);
+      `);
       // Keep earlier records in task history when an old database has multiple tasks per edge.
       this.db.exec(`
         UPDATE sync_tasks SET edge_id = NULL WHERE id IN (
@@ -865,7 +872,7 @@ export class CalculateRepository {
     const bit = DUPLICATE_MEDIA_BITS.get(mediaType);
     return this.db.prepare(`
       SELECT group_json FROM duplicate_cache_groups WHERE scope = ? ${bit ? 'AND (media_mask & ?) <> 0' : ''}
-      ORDER BY position LIMIT ? OFFSET ?
+      ORDER BY (file_count - 1) * file_size DESC, position LIMIT ? OFFSET ?
     `).all(nodeId ?? '', ...(bit ? [bit] : []), limit, offset).map(({ group_json }) => JSON.parse(group_json));
   }
 
@@ -1193,6 +1200,7 @@ export class CalculateRepository {
     return this.db.prepare(`
       SELECT DISTINCT f.media_type AS type FROM files f
       WHERE f.node_id = ? AND f.kind = 'file' AND f.media_type IN ('image', 'video')
+        AND f.size <= ${MAX_MEDIA_ANALYSIS_BYTES}
         AND (? OR f.path = ? || f.name)
         AND NOT EXISTS (
           SELECT 1 FROM media_embeddings e LEFT JOIN embedding_models m ON m.model_id = e.model_id
@@ -1205,6 +1213,11 @@ export class CalculateRepository {
   saveFileFingerprint(nodeId, fileId, md5, contentHash) {
     this.db.prepare('UPDATE files SET md5 = ?, content_hash = COALESCE(?, content_hash) WHERE node_id = ? AND id = ?')
       .run(md5, contentHash ?? null, nodeId, fileId);
+  }
+
+  savePhotoOriginalSize(nodeId, fileId, size) {
+    this.db.prepare(`UPDATE files SET size = ?, metadata_json = json_set(metadata_json, '$.sizeKnown', json('true'))
+      WHERE node_id = ? AND id = ?`).run(size, nodeId, fileId);
   }
 
   listDirectFilePage(nodeId, prefix, start, limit, photos) {
@@ -1240,11 +1253,7 @@ export class CalculateRepository {
         )
       SELECT COUNT(*) AS tags, COUNT(DISTINCT file_id) AS classifiedFiles FROM resolved WHERE name IS NOT NULL
     `).get(JSON.stringify(Object.fromEntries(tagOverrides)), nodeId);
-    const pendingMediaTypes = this.db.prepare(`
-      SELECT DISTINCT media_type AS type FROM files f
-      WHERE f.node_id = ? AND f.kind = 'file' AND f.media_type IS NOT NULL AND (? OR f.path = ? || f.name)
-        AND NOT EXISTS (SELECT 1 FROM media_embeddings e WHERE e.file_id = f.id)
-    `).all(nodeId, Number(photos), prefix).map(({ type }) => type);
+    const pendingMediaTypes = this.unanalyzedMediaTypes(nodeId, prefix, photos);
     return { summary: { ...files, ...embeddings, ...tags }, pendingMediaTypes };
   }
 
@@ -1438,6 +1447,11 @@ export class CalculateRepository {
       ? "SELECT task_json FROM background_tasks WHERE state IN ('pending', 'running')"
       : 'SELECT task_json FROM background_tasks ORDER BY updated_at DESC, rowid DESC'
     ).all().map(({ task_json }) => json(task_json));
+  }
+
+  getBackgroundTask(id) {
+    const row = this.db.prepare('SELECT task_json FROM background_tasks WHERE id = ?').get(id);
+    return row ? json(row.task_json) : null;
   }
 
   listSyncTasks({ state = null } = {}) {

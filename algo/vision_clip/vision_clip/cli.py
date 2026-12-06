@@ -6,6 +6,9 @@ import argparse
 import json
 import platform
 import shutil
+import sys
+import threading
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import onnxruntime as ort
@@ -84,6 +87,40 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _analyze_path(pipeline: VisionPipeline, path: Path, args: argparse.Namespace) -> dict:
+    media_type = detect_type(path)
+    if media_type == "image":
+        return pipeline.analyze_image(path, topk=args.topk, with_vector=args.with_vector)
+    if media_type == "video":
+        return pipeline.analyze_video(
+            path, topk=args.topk, interval_s=args.interval,
+            max_keyframes=args.max_keyframes, with_vector=args.with_vector,
+        )
+    raise ValueError(f"不支持的媒体格式：{path}")
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    # Keep stdout reserved for the line protocol, including during model startup.
+    output = sys.stdout
+    print(json.dumps({"threadId": threading.get_native_id()}), file=output, flush=True)
+    with redirect_stdout(sys.stderr):
+        pipeline = VisionPipeline(variant=args.variant, providers=["cpu"])
+        pipeline.warmup()
+        for line in sys.stdin:
+            request = json.loads(line)
+            results = []
+            for raw in request["paths"]:
+                try:
+                    payload = _analyze_path(pipeline, Path(raw), args)
+                    results.append(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+                except Exception as exc:
+                    print(f"CLIP 分析失败：{exc}", file=sys.stderr)
+                    results.append("null")
+            print(f'{{"id":{json.dumps(request["id"])},"results":[{",".join(results)}]}}',
+                  file=output, flush=True)
+    return 0
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
     paths = collect_media(args.paths, default_dir=SAMPLES_DIR / "raw")
     if not paths:
@@ -95,21 +132,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     pipeline.warmup()
     results = []
     for path in paths:
-        media_type = detect_type(path)
-        if media_type == "image":
-            payload = pipeline.analyze_image(
-                path, topk=args.topk, with_vector=args.with_vector
-            )
-        elif media_type == "video":
-            payload = pipeline.analyze_video(
-                path,
-                topk=args.topk,
-                interval_s=args.interval,
-                max_keyframes=args.max_keyframes,
-                with_vector=args.with_vector,
-            )
-        else:
-            continue
+        payload = _analyze_path(pipeline, path, args)
         results.append(payload)
         if args.out or args.json:
             continue
@@ -329,6 +352,11 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--providers", nargs="*", default=["cpu"])
     analyze.add_argument("--threads", type=int, default=None)
     analyze.set_defaults(func=cmd_analyze)
+
+    worker = sub.add_parser("worker", help="通过标准输入持续接收媒体分析请求")
+    worker.add_argument("--variant", default=DEFAULT_VARIANT, choices=list(VARIANTS))
+    worker.set_defaults(func=cmd_worker, topk=10, interval=1.0,
+                        max_keyframes=DEFAULT_MAX_KEYFRAMES, with_vector=True)
 
     index = sub.add_parser("index", help="把图片/视频写入 SQLite 向量索引")
     index.add_argument("paths", nargs="*")

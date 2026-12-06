@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from .clip import ChineseClip
 from .config import (
@@ -303,7 +304,7 @@ class VisionPipeline:
     def warmup(self, image_path: str | Path | None = None) -> None:
         from .config import SAMPLES_DIR
 
-        path = Path(image_path) if image_path else sorted((SAMPLES_DIR / "raw").glob("*.jpg"))[0]
-        image, _ = load_image(path)
+        path = Path(image_path) if image_path else next(iter(sorted((SAMPLES_DIR / "raw").glob("*.jpg"))), None)
+        image = load_image(path)[0] if path else Image.new("RGB", (224, 224))
         vector = self.clip.encode_images([image])
         self.clip.score_tags(vector, topk=1)

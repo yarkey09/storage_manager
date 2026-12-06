@@ -495,6 +495,17 @@ async function handleDomain(req, res, url) {
     sendJson(res, 200, service.listBackgroundTasks());
     return;
   }
+  if (url.pathname === '/api/cleanup/check' && ['GET', 'POST'].includes(req.method)) {
+    const category = url.searchParams.get('category');
+    const minBytes = Number(url.searchParams.get('minBytes') ?? 1024 ** 3);
+    if (!['duplicates', 'quality', 'screenshots', 'large'].includes(category) || !Number.isSafeInteger(minBytes) || minBytes < 1) {
+      throw new HttpError('清理类型或大小门槛无效', 400, 'INVALID_CLEANUP_FILTER');
+    }
+    const options = { category, minBytes, nodeId: url.searchParams.get('nodeId') || null };
+    const starting = req.method === 'POST';
+    sendJson(res, starting ? 202 : 200, { task: starting ? service.startCleanupCheck(options) : service.cleanupCheckStatus(options) });
+    return;
+  }
   if (url.pathname === '/api/cleanup' && ['GET', 'POST'].includes(req.method)) {
     const category = url.searchParams.get('category');
     const minBytes = Number(url.searchParams.get('minBytes') ?? 1024 ** 3);

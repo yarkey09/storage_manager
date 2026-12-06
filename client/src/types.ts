@@ -70,7 +70,7 @@ export interface NodeStatus {
   role: NodeRole;
   state: string;
   root?: string;
-  indexStats?: { files: number; bytes: number; fingerprintedFiles: number; imageFiles: number; videoFiles: number; mediaFiles: number; mediaBytes: number; analyzedFiles: number } | null;
+  indexStats?: { files: number; bytes: number; fingerprintedFiles: number; imageFiles: number; videoFiles: number; mediaFiles: number; mediaBytes: number; analysisEligibleFiles?: number; analyzedFiles: number } | null;
   authorized?: boolean;
   authorization?: 'notDetermined' | 'restricted' | 'denied';
   authorizedPaths?: string[];
@@ -102,16 +102,20 @@ export type MountedVolume = { name: string; path: string; nodes: StorageBinding[
 
 export interface BackgroundTask {
   id: string;
-  type: 'cloud_inventory' | 'inventory' | 'fingerprint' | 'duplicates' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
+  type: 'cloud_inventory' | 'inventory' | 'fingerprint' | 'duplicates' | 'cleanup' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
   state: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'interrupted' | 'cancelled' | 'draft';
   nodeId: string | null;
   nodeName: string | null;
   targetNodeId?: string;
   mediaType?: 'image' | 'video';
+  cleanupCategory?: CleanupCategory;
+  minBytes?: number;
   phase: string | null;
   current: string | null;
   progress: { done: number; total: number | null; unit: string } | null;
   error: string | null;
+  execution?: { processId: number; threadId: number };
+  clipExecution?: { processId: number; threadId: number | null };
   createdAt: string;
   updatedAt: string;
 }
@@ -215,6 +219,7 @@ export interface NodeContentEntry {
   modifiedAt: string | null;
   md5?: string | null;
   mediaType: 'image' | 'video' | null;
+  analysisEligible?: boolean;
   thumbnailUrl: string | null;
 }
 
@@ -288,7 +293,7 @@ export type MediaAnalyses = Record<AnalysisMediaType, MediaAnalysisStatus | null
 
 export interface MediaAnalysisStatus {
   state: 'running' | 'completed' | 'interrupted';
-  phase: 'downloading' | 'analyzing' | 'publishing' | null;
+  phase: 'waiting' | 'downloading' | 'analyzing' | 'publishing' | null;
   current: string | null;
   total: number;
   succeeded: number;

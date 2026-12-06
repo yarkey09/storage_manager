@@ -197,10 +197,9 @@ export const api = {
     }),
   duplicateNodes: (signal: AbortSignal) =>
     request<{ nodes: DuplicateNode[] }>('/api/duplicates/nodes', { signal }),
-  duplicateProgress: (signal: AbortSignal) =>
-    request<{ task: Pick<BackgroundTask, 'nodeId' | 'phase' | 'progress'> | null }>('/api/duplicates/progress', { signal }),
-  refreshDuplicates: (nodeId: string, mediaType: CatalogMediaType | null) =>
-    request<DuplicateCheckResult>(`/api/duplicates/pages/refresh?${new URLSearchParams({ nodeId, ...(mediaType ? { mediaType } : {}) })}`, { method: 'POST' }),
+  cleanupCheck: (category: CleanupCategory | 'duplicates', nodeId: string, minBytes: number, start: boolean, signal?: AbortSignal) =>
+    request<{ task: BackgroundTask | null }>(`/api/cleanup/check?${new URLSearchParams({ category, nodeId, minBytes: String(minBytes) })}`,
+      { method: start ? 'POST' : 'GET', signal }),
   cachedDuplicates: (nodeId: string, mediaType: CatalogMediaType | null, signal?: AbortSignal) =>
     request<DuplicateCheckResult | null>(`/api/duplicates/pages?${new URLSearchParams({ nodeId, ...(mediaType ? { mediaType } : {}) })}`, { signal }),
   duplicatePage: (snapshot: string, offset: number, mediaType: CatalogMediaType | null) =>
@@ -219,10 +218,10 @@ export const api = {
     request<{ ok: boolean }>('/api/cleanup/reveal-file', {
       method: 'POST', body: JSON.stringify({ nodeId, fileId }),
     }),
-  cleanup: (category: CleanupCategory, nodeId: string, minBytes: number, offset: number, limit: number, refresh: boolean, signal: AbortSignal) =>
+  cleanup: (category: CleanupCategory, nodeId: string, minBytes: number, offset: number, limit: number, signal: AbortSignal) =>
     request<CleanupPage>(`/api/cleanup?${new URLSearchParams({
       category, nodeId, minBytes: String(minBytes), offset: String(offset), limit: String(limit),
-    })}`, { method: refresh ? 'POST' : 'GET', signal }),
+    })}`, { signal }),
   mediaTags: (refresh: boolean, signal: AbortSignal) =>
     request<MediaTagList>(`/api/media/tags${refresh ? '?refresh=true' : ''}`, { signal }),
   editMediaTag: (method: 'POST' | 'PATCH' | 'DELETE', name: string, newName?: string) =>

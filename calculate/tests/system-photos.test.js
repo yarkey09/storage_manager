@@ -20,7 +20,7 @@ test('system photos saves a read-only inventory and gates network access per ope
         { assetId: 'video-1/L0/001', name: '相同名称', mediaType: 'video', modifiedAt: '2025-01-01T00:00:00Z' },
       ] };
       if (operation === 'thumbnail') return Buffer.from('thumbnail');
-      if (operation === 'export' && !options.allowNetwork) throw Object.assign(new Error('原件位于 iCloud'), {
+      if (operation === 'export' && options.assetId.startsWith('video-') && !options.allowNetwork) throw Object.assign(new Error('原件位于 iCloud'), {
         code: 'PHOTOS_LOCAL_MEDIA_UNAVAILABLE',
       });
       const path = `${options.destination}${operation === 'export' ? '.mov' : '.jpg'}`;
@@ -75,8 +75,9 @@ test('system photos saves a read-only inventory and gates network access per ope
     assert.equal(await readFile((await service.prepareMediaContent(video.id)).path, 'utf8'), 'export');
     authorization = 'denied';
     await assert.rejects(service.prepareMediaContent(video.id), { code: 'PHOTOS_UNAUTHORIZED' });
-    assert.deepEqual(calls.filter(({ operation }) => operation === 'export').map(({ allowNetwork }) => allowNetwork),
-      [false, true, false, true]);
+    assert.deepEqual(calls.filter(({ operation }) => operation === 'export').map(({ assetId, allowNetwork }) => [assetId, allowNetwork]),
+      [['image-1/L0/001', false], ['video-1/L0/001', false], ['video-1/L0/001', true],
+        ['video-1/L0/001', false], ['video-1/L0/001', true]]);
 
     service.closeNodeIndexes();
     const reopened = new CalculateService(repository, { photosBridge });
