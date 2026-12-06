@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>IO 节点调试台 · 影格 Cubby</title>
+  <link rel="stylesheet" href="./io-node-debug.css" />
+</head>
+<body>
+  <div class="lab-shell">
+    <header class="lab-header">
+      <a class="wordmark" href="/" aria-label="刷新节点调试台">
+        <span class="wordmark-mark">C</span>
+        <span><strong>IO 节点调试台</strong><small>影格 Cubby / 本地调试工具</small></span>
+      </a>
+      <div class="header-state"><span class="live-dot"></span><span>本地服务</span><strong id="service-state">连接中</strong></div>
+    </header>
+
+    <main class="lab-main">
+      <section class="intro">
+        <div>
+          <p class="kicker">节点适配器 / 运行时检查器</p>
+          <h1>节点实验台</h1>
+          <p>从统一契约检查文件夹与百度网盘。节点类型只表示访问方式，目录用途由名称和角色表达。</p>
+        </div>
+        <div class="policy-ruler" aria-label="同步策略">
+          <span><i>01</i> 仅追加</span><span><i>02</i> 重复时跳过</span>
+          <span><i>03</i> 不覆盖</span><span><i>04</i> 不删除</span>
+        </div>
+      </section>
+
+      <section class="runtime-strip" aria-label="运行时摘要">
+        <div><span>已注册类型</span><strong id="type-count">--</strong><small id="type-list">加载中</small></div>
+        <div><span>活动节点</span><strong id="node-count">--</strong><small>运行时节点实例</small></div>
+        <div><span>接口契约</span><strong>v0.1</strong><small>状态 / 列目录 / 元数据 / 传输</small></div>
+        <div><span>安全策略</span><strong>只读*</strong><small>*沙箱内允许创建目录</small></div>
+      </section>
+
+      <div class="workspace">
+        <aside class="node-rail">
+          <div class="section-label"><span>节点列表</span><button id="refresh-all" type="button" title="刷新全部节点">↻</button></div>
+          <div id="node-list" class="node-list" aria-live="polite"></div>
+          <div class="sandbox-note">
+            <strong>本地调试沙箱</strong><code>系统临时目录</code>
+            <p>路径越界与符号链接逃逸由适配器拦截。</p>
+          </div>
+        </aside>
+
+        <section class="inspector">
+          <header class="inspector-head">
+            <div class="node-identity">
+              <span class="node-glyph" id="node-glyph">⌁</span>
+              <div><p id="node-type">请选择节点</p><h2 id="node-name">等待节点注册</h2></div>
+            </div>
+            <div class="state-badge" id="node-state"><i></i><span>未知</span></div>
+          </header>
+
+          <div class="detail-panel">
+            <div class="panel-title"><span>节点详情</span><small>点击左侧节点切换查看</small></div>
+            <dl id="node-details" class="detail-grid"></dl>
+          </div>
+
+          <div id="baidu-panel" class="baidu-panel" hidden>
+            <div class="panel-title">
+              <span>百度网盘连接</span>
+              <small id="baidu-connection-label">等待检查</small>
+            </div>
+            <div class="baidu-status-line">
+              <div>
+                <span>连接验证</span>
+                <strong id="baidu-test-title">尚未测试</strong>
+                <small id="baidu-test-detail">保存配置并授权后执行真实 API 检查</small>
+              </div>
+              <button id="test-baidu" class="compact-button compact-button--primary" type="button">测试连接</button>
+            </div>
+            <form id="baidu-config-form" class="baidu-form">
+              <label>
+                <span>AppKey</span>
+                <input id="baidu-app-key" name="appKey" autocomplete="off" maxlength="128" placeholder="百度开放平台 AppKey" />
+              </label>
+              <label>
+                <span>SecretKey</span>
+                <input id="baidu-secret-key" name="secretKey" type="password" autocomplete="new-password" maxlength="256" placeholder="不会在页面回显" />
+              </label>
+              <label>
+                <span>回调地址</span>
+                <input id="baidu-redirect-uri" name="redirectUri" autocomplete="off" maxlength="2048" placeholder="公共 HTTPS 回调地址" />
+              </label>
+              <button id="save-baidu-config" class="compact-button" type="submit">保存配置</button>
+            </form>
+            <div class="auth-strip">
+              <button id="begin-baidu-auth" class="compact-button compact-button--primary" type="button">打开授权页</button>
+              <input id="baidu-auth-code" autocomplete="off" maxlength="512" placeholder="回调中的 code" />
+              <input id="baidu-auth-state" autocomplete="off" maxlength="512" placeholder="回调中的 state" />
+              <button id="complete-baidu-auth" class="compact-button" type="button">完成授权</button>
+              <button id="disconnect-baidu" class="compact-button compact-button--danger" type="button">断开连接</button>
+            </div>
+          </div>
+
+          <div class="capability-panel">
+            <div class="panel-title"><span>节点能力</span><small>以适配器声明为准，不推测行为</small></div>
+            <div id="capability-grid" class="capability-grid"></div>
+          </div>
+
+          <div class="command-panel">
+            <div class="panel-title"><span>调试命令</span><small id="endpoint-label">/api/io-nodes</small></div>
+            <div class="path-control">
+              <label for="path-input">节点路径</label>
+              <div class="path-input-wrap">
+                <span>/</span><input id="path-input" type="text" value="" placeholder="根目录" autocomplete="off" spellcheck="false" />
+                <button id="clear-path" type="button" title="清空路径">×</button>
+              </div>
+            </div>
+            <div class="command-row">
+              <button class="command command--primary" data-command="list" type="button">
+                <span class="command-icon">⌘</span><span><strong>列出目录</strong><small>读取当前路径的内容</small></span>
+              </button>
+              <button class="command" data-command="status" type="button">
+                <span class="command-icon">◎</span><span><strong>检查状态</strong><small>重新探测节点连接</small></span>
+              </button>
+              <button class="command" data-command="mkdir" type="button">
+                <span class="command-icon">＋</span><span><strong>创建目录</strong><small>仅允许在调试沙箱内</small></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="browser-panel">
+            <div class="panel-title"><span>目录响应</span><small id="entry-summary">尚未读取目录</small></div>
+            <div class="file-table-wrap">
+              <table class="file-table">
+                <thead><tr><th>名称</th><th>类型</th><th>大小</th><th>修改时间</th></tr></thead>
+                <tbody id="file-rows"><tr class="empty-row"><td colspan="4">选择节点并读取目录</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <aside class="console-pane">
+          <div class="console-head"><span>事件日志</span><button id="clear-log" type="button">清空</button></div>
+          <div class="console-body" id="console-log" aria-live="polite"></div>
+          <div class="console-foot"><span>JSON</span><span>仅在本机处理</span></div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="mkdir-dialog">
+    <form method="dialog" id="mkdir-form">
+      <div class="dialog-index">03 / 创建目录</div>
+      <h2>创建调试目录</h2>
+      <p>目录将创建在当前节点路径下。百度节点会执行真实远端写入，因此默认禁用。</p>
+      <label for="folder-name">文件夹名称</label>
+      <input id="folder-name" name="name" required maxlength="80" autocomplete="off" placeholder="例如：import-test" />
+      <div class="dialog-actions">
+        <button value="cancel" type="button" id="cancel-mkdir">取消</button>
+        <button value="default" type="submit">创建目录</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="./io-node-debug.js"></script>
+</body>
+</html>

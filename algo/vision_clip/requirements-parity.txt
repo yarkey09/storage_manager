@@ -1,0 +1,3 @@
+# 可选：仅用于和 OFA-Sys 原始 PyTorch 权重做 ONNX 一致性校验
+torch>=2.2
+transformers>=4.36

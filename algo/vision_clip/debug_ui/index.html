@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Vision CLIP · 算法调试台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <strong>VISION CLIP</strong>
+            <span>算法调试台</span>
+          </div>
+        </div>
+        <div class="model-switch" role="group" aria-label="模型精度">
+          <button class="model-option is-active" data-variant="int8">INT8 <small>FAST</small></button>
+          <button class="model-option" data-variant="fp32">FP32 <small>QUALITY</small></button>
+        </div>
+        <div class="runtime-status">
+          <span class="status-dot"></span>
+          <span id="runtimeText">连接中</span>
+          <span class="divider"></span>
+          <span id="libraryCount">0 项已载入</span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="source-panel">
+          <section class="panel-section">
+            <div class="section-heading">
+              <span class="section-index">01</span>
+              <h2>输入媒体</h2>
+            </div>
+            <label class="drop-zone" id="dropZone" for="fileInput">
+              <input id="fileInput" type="file" accept="image/*,video/*" />
+              <span class="drop-symbol" aria-hidden="true">＋</span>
+              <strong>选择图片或视频</strong>
+              <span id="fileHint">JPEG · PNG · WebP · MP4 · MOV</span>
+            </label>
+            <div class="selected-file" id="selectedFile" hidden>
+              <span class="file-kind" id="fileKind">IMG</span>
+              <div>
+                <strong id="fileName"></strong>
+                <span id="fileMeta"></span>
+              </div>
+              <button class="icon-button" id="clearFile" title="清除选择" aria-label="清除选择">×</button>
+            </div>
+          </section>
+
+          <section class="panel-section samples-section">
+            <div class="section-heading compact">
+              <span class="section-index">02</span>
+              <h2>内置样例</h2>
+              <div class="sample-tabs" role="group" aria-label="样例类型">
+                <button class="sample-tab is-active" data-filter="image">图</button>
+                <button class="sample-tab" data-filter="video">视频</button>
+              </div>
+            </div>
+            <div class="sample-grid" id="sampleGrid"></div>
+          </section>
+
+          <section class="panel-section parameters">
+            <div class="section-heading compact">
+              <span class="section-index">03</span>
+              <h2>推理参数</h2>
+            </div>
+            <div class="parameter-grid">
+              <label>
+                <span>标签数</span>
+                <input id="topkInput" type="number" min="1" max="30" value="10" />
+              </label>
+              <label>
+                <span>抽帧间隔</span>
+                <div class="unit-input">
+                  <input id="intervalInput" type="number" min="0.2" max="60" step="0.2" value="1" />
+                  <b>s</b>
+                </div>
+              </label>
+              <label>
+                <span>最大关键帧</span>
+                <input id="framesInput" type="number" min="1" max="64" value="12" />
+              </label>
+            </div>
+          </section>
+
+          <button class="primary-action" id="analyzeButton" disabled>
+            <span>运行分析</span>
+            <b aria-hidden="true">↗</b>
+          </button>
+        </aside>
+
+        <section class="result-panel">
+          <div class="result-toolbar">
+            <div>
+              <span class="eyebrow">CURRENT RUN</span>
+              <h1 id="resultTitle">等待输入</h1>
+            </div>
+            <div class="result-actions">
+              <span class="model-badge" id="modelBadge">INT8 · 512D</span>
+              <button class="text-button" id="rawButton" disabled>查看 JSON</button>
+            </div>
+          </div>
+
+          <div class="empty-state" id="emptyState">
+            <div class="empty-visual" aria-hidden="true">
+              <span></span><span></span><span></span><span></span>
+              <i>512</i>
+            </div>
+            <strong>暂无分析结果</strong>
+            <span>选择左侧媒体并运行分析</span>
+          </div>
+
+          <div class="result-content" id="resultContent" hidden>
+            <div class="media-stage" id="mediaStage">
+              <div class="media-frame" id="mediaFrame"></div>
+              <div class="stage-data">
+                <div>
+                  <span>媒体类型</span>
+                  <strong id="mediaType">—</strong>
+                </div>
+                <div>
+                  <span>尺寸 / 时长</span>
+                  <strong id="mediaDimensions">—</strong>
+                </div>
+                <div>
+                  <span>内容 ID</span>
+                  <strong id="mediaId">—</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="analysis-grid">
+              <section class="analysis-block tags-block">
+                <div class="block-heading">
+                  <div>
+                    <span class="eyebrow">ZERO-SHOT</span>
+                    <h2>标签结果</h2>
+                  </div>
+                  <span id="tagCount">0 TAGS</span>
+                </div>
+                <div class="tag-list" id="tagList"></div>
+              </section>
+
+              <section class="analysis-block metrics-block">
+                <div class="block-heading">
+                  <div>
+                    <span class="eyebrow">PERFORMANCE</span>
+                    <h2>阶段耗时</h2>
+                  </div>
+                  <strong id="totalTime">—</strong>
+                </div>
+                <div class="timing-list" id="timingList"></div>
+              </section>
+            </div>
+
+            <section class="keyframe-section" id="keyframeSection" hidden>
+              <div class="block-heading">
+                <div>
+                  <span class="eyebrow">VIDEO TIMELINE</span>
+                  <h2>关键帧</h2>
+                </div>
+                <span id="keyframeCount">0 FRAMES</span>
+              </div>
+              <div class="keyframe-strip" id="keyframeStrip"></div>
+            </section>
+          </div>
+        </section>
+
+        <aside class="search-panel">
+          <section class="search-head">
+            <div class="section-heading">
+              <span class="section-index">04</span>
+              <h2>语义检索</h2>
+            </div>
+            <form class="search-form" id="searchForm">
+              <input id="searchInput" type="search" placeholder="输入中文描述" autocomplete="off" />
+              <button type="submit" class="icon-button search-submit" title="搜索" aria-label="搜索">→</button>
+            </form>
+            <div class="query-presets" id="queryPresets">
+              <button>森林里的瀑布</button>
+              <button>裹着毛毯的小狗</button>
+              <button>水下的水母</button>
+            </div>
+          </section>
+
+          <section class="search-results">
+            <div class="search-summary">
+              <span id="searchSummary">当前模型暂无媒体</span>
+              <button class="text-button danger" id="resetButton">清空</button>
+            </div>
+            <div class="search-empty" id="searchEmpty">
+              <span aria-hidden="true">⌕</span>
+              <strong>等待查询</strong>
+            </div>
+            <div class="result-list" id="searchResultList"></div>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <dialog id="jsonDialog">
+      <div class="dialog-head">
+        <strong>原始 JSON</strong>
+        <button class="icon-button" id="closeDialog" aria-label="关闭">×</button>
+      </div>
+      <pre id="jsonOutput"></pre>
+    </dialog>
+
+    <div class="busy-overlay" id="busyOverlay" hidden>
+      <div class="busy-panel">
+        <span class="spinner" aria-hidden="true"></span>
+        <strong id="busyTitle">正在加载模型</strong>
+        <span id="busyDetail">首次运行需要几秒</span>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

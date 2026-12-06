@@ -1,0 +1,15 @@
+{
+  "name": "@cubby/calculate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateful orchestration service for Cubby nodes, files, sync, duplicates and media search",
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check index.js && node --check server.mjs && node --check service.js && node --check state/repository.js && node --check system/folder-picker.js && node --check graph/node-graph.js && node --check core/errors.js",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

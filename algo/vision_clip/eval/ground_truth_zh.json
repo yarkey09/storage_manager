@@ -1,0 +1,149 @@
+{
+  "schema_version": "1.0",
+  "note": "19 张 picsum/Unsplash 示例图的中文人工标注。概念用同义词组表示，用于跨模型变体的可比评测。",
+  "images": {
+    "picsum-237": {
+      "file": "samples/raw/picsum-237.jpg",
+      "description": "黑色小狗坐在木地板上，室内",
+      "concepts": [["狗", "小狗", "犬", "黑色小狗"], ["黑色", "黑"], ["木地板", "地板", "木头", "室内"], ["动物"]]
+    },
+    "picsum-1003": {
+      "file": "samples/raw/picsum-1003.jpg",
+      "description": "森林中的小鹿，背景虚化",
+      "concepts": [["鹿", "小鹿", "麋鹿", "羚羊"], ["森林", "树林", "树木"], ["野生动物", "动物"]]
+    },
+    "picsum-1005": {
+      "file": "samples/raw/picsum-1005.jpg",
+      "description": "男人背对镜头望向海边日落",
+      "concepts": [["男人", "男性", "男子", "人"], ["海洋", "大海", "海边", "海滩"], ["日落", "夕阳", "黄昏", "晚霞"], ["户外", "户外风景", "自然"]]
+    },
+    "picsum-1011": {
+      "file": "samples/raw/picsum-1011.jpg",
+      "description": "女人在独木舟上划桨，湖泊与森林",
+      "concepts": [["女人", "女性", "女子", "女孩"], ["独木舟", "划艇", "小船", "船"], ["湖泊", "湖", "水面"], ["森林", "树", "山"]]
+    },
+    "picsum-1015": {
+      "file": "samples/raw/picsum-1015.jpg",
+      "description": "从悬崖俯瞰峡湾，水面、山峦与人群",
+      "concepts": [["峡湾", "悬崖", "山崖", "峡谷"], ["水", "海", "湖", "海洋"], ["天空", "云"], ["风景照", "风景", "户外"], ["人群", "人"]]
+    },
+    "picsum-1016": {
+      "file": "samples/raw/picsum-1016.jpg",
+      "description": "日落时的红色岩石峡谷",
+      "concepts": [["峡谷", "岩石", "悬崖", "山"], ["日落", "夕阳", "天空", "云"], ["沙漠", "风景"]]
+    },
+    "picsum-1018": {
+      "file": "samples/raw/picsum-1018.jpg",
+      "description": "绿色丘陵间的蜿蜒公路，阴天",
+      "concepts": [["山", "丘陵", "山谷"], ["道路", "公路", "山路", "街道"], ["草地", "绿色"], ["天空", "云"]]
+    },
+    "picsum-1025": {
+      "file": "samples/raw/picsum-1025.jpg",
+      "description": "八哥犬裹着格子毛毯坐在森林小路上",
+      "concepts": [["狗", "小狗", "八哥犬", "巴哥犬"], ["毛毯", "毯子", "毛巾", "被子"], ["森林", "户外", "小路", "树林"], ["动物"]]
+    },
+    "picsum-1027": {
+      "file": "samples/raw/picsum-1027.jpg",
+      "description": "女性面部特写，棕发红唇",
+      "concepts": [["女人", "女性", "女子", "脸", "面部"], ["人像", "特写", "肖像"], ["头发", "嘴唇", "化妆"]]
+    },
+    "picsum-1039": {
+      "file": "samples/raw/picsum-1039.jpg",
+      "description": "绿色森林中的瀑布，苔藓与溪流",
+      "concepts": [["瀑布"], ["森林", "树", "绿色"], ["水", "河流", "溪流"], ["自然", "风景"]]
+    },
+    "picsum-1043": {
+      "file": "samples/raw/picsum-1043.jpg",
+      "description": "山谷、花岗岩峭壁、松林与河流",
+      "concepts": [["山谷", "峡谷", "山", "悬崖"], ["森林", "树", "松树"], ["河流", "水"], ["天空", "云"]]
+    },
+    "picsum-1044": {
+      "file": "samples/raw/picsum-1044.jpg",
+      "description": "薄雾中站在河边的人，森林与远山",
+      "concepts": [["人", "男人", "徒步", "人物"], ["河流", "水", "溪流"], ["森林", "树"], ["雾", "薄雾"], ["山"]]
+    },
+    "picsum-1060": {
+      "file": "samples/raw/picsum-1060.jpg",
+      "description": "手冲咖啡器具与咖啡壶，咖啡馆操作台",
+      "concepts": [["咖啡", "浓咖啡"], ["咖啡馆", "厨房", "吧台", "桌子", "室内"], ["水壶", "器具", "咖啡壶"], ["饮料", "饮品"]]
+    },
+    "picsum-1062": {
+      "file": "samples/raw/picsum-1062.jpg",
+      "description": "八哥犬裹着毛毯趴在床上，室内",
+      "concepts": [["狗", "小狗", "八哥犬", "巴哥犬"], ["毛毯", "毯子", "被子"], ["床", "室内", "家具"], ["动物"]]
+    },
+    "picsum-1069": {
+      "file": "samples/raw/picsum-1069.jpg",
+      "description": "深蓝水下的橙色水母",
+      "concepts": [["水母"], ["水下", "海洋", "水族馆"], ["蓝色"], ["动物"]]
+    },
+    "picsum-1074": {
+      "file": "samples/raw/picsum-1074.jpg",
+      "description": "母狮面部特写，暗色背景",
+      "concepts": [["狮子", "母狮"], ["野生动物", "动物", "猫科"], ["人像", "特写", "脸"]]
+    },
+    "picsum-1080": {
+      "file": "samples/raw/picsum-1080.jpg",
+      "description": "草莓特写，红色果实与绿叶",
+      "concepts": [["草莓"], ["水果", "食物", "浆果"], ["红色"], ["特写", "微距"]]
+    },
+    "picsum-1084": {
+      "file": "samples/raw/picsum-1084.jpg",
+      "description": "沙滩上休息的海象群",
+      "concepts": [["海象", "海豹", "海洋哺乳动物"], ["海滩", "沙滩", "海岸"], ["野生动物", "动物"]]
+    },
+    "picsum-292": {
+      "file": "samples/raw/picsum-292.jpg",
+      "description": "木桌上的红甘蓝、蔬菜与水果",
+      "concepts": [["蔬菜", "卷心菜", "甘蓝", "农产品"], ["食物", "水果", "餐食"], ["木桌", "桌子", "砧板"], ["红色", "紫色"]]
+    }
+  },
+  "retrieval_queries": [
+    {"text": "木地板上的一只黑色小狗", "targets": ["picsum-237"]},
+    {"text": "森林里站立的小鹿", "targets": ["picsum-1003"]},
+    {"text": "日落时分望向大海的男人", "targets": ["picsum-1005"]},
+    {"text": "在湖上划独木舟的女人", "targets": ["picsum-1011"]},
+    {"text": "从高处悬崖俯瞰峡湾", "targets": ["picsum-1015"]},
+    {"text": "日落时的红色岩石峡谷", "targets": ["picsum-1016"]},
+    {"text": "穿过绿色丘陵的蜿蜒公路", "targets": ["picsum-1018"]},
+    {"text": "裹着毛毯的八哥犬", "targets": ["picsum-1025", "picsum-1062"]},
+    {"text": "女性面部特写", "targets": ["picsum-1027"]},
+    {"text": "绿色森林中的瀑布", "targets": ["picsum-1039"]},
+    {"text": "有河流和松树的山谷", "targets": ["picsum-1043"]},
+    {"text": "站在薄雾河边的人", "targets": ["picsum-1044"]},
+    {"text": "操作台上的手冲咖啡器具", "targets": ["picsum-1060"]},
+    {"text": "水下的橙色水母", "targets": ["picsum-1069"]},
+    {"text": "直视镜头的母狮", "targets": ["picsum-1074"]},
+    {"text": "新鲜草莓特写", "targets": ["picsum-1080"]},
+    {"text": "在沙滩上休息的海象", "targets": ["picsum-1084"]},
+    {"text": "木桌上的蔬菜和卷心菜", "targets": ["picsum-292"]},
+    {"text": "裹着毯子的可爱小动物", "targets": ["picsum-1025", "picsum-1062"]},
+    {"text": "盯着镜头的猛兽", "targets": ["picsum-1074"]},
+    {"text": "水边寒冷有雾的清晨", "targets": ["picsum-1044"]},
+    {"text": "冲泡热饮的设备", "targets": ["picsum-1060"]},
+    {"text": "深蓝色水中的发光小生物", "targets": ["picsum-1069"]},
+    {"text": "甜味的红色水果零食", "targets": ["picsum-1080"]},
+    {"text": "黄金时刻的岩石地貌", "targets": ["picsum-1016"]},
+    {"text": "被森林环绕的平静湖面", "targets": ["picsum-1011"]},
+    {"text": "站在高高的岩石观景台上的人群", "targets": ["picsum-1015"]},
+    {"text": "茂密绿林中的流水", "targets": ["picsum-1039"]},
+    {"text": "木制表面上摆放的新鲜农产品", "targets": ["picsum-292"]},
+    {"text": "室内休息的宠物", "targets": ["picsum-237", "picsum-1025", "picsum-1062"]},
+    {"text": "阴天里安静的山路", "targets": ["picsum-1018"]},
+    {"text": "有峭壁和松树的山谷", "targets": ["picsum-1043"]},
+    {"text": "在岸边休息的海洋动物", "targets": ["picsum-1084"]},
+    {"text": "阳光森林里的鹿", "targets": ["picsum-1003"]},
+    {"text": "眺望地平线的人", "targets": ["picsum-1005"]},
+    {"text": "红唇女性的特写", "targets": ["picsum-1027"]}
+  ],
+  "video_queries": [
+    {"text": "森林里的小鹿", "target": "nature.mp4", "time_range": [0.0, 2.0]},
+    {"text": "绿色森林中的瀑布", "target": "nature.mp4", "time_range": [2.0, 4.0]},
+    {"text": "水下的橙色水母", "target": "nature.mp4", "time_range": [4.0, 6.0]},
+    {"text": "沙滩上休息的海象", "target": "nature.mp4", "time_range": [6.0, 8.0]},
+    {"text": "手冲咖啡器具", "target": "city_life.mp4", "time_range": [0.0, 2.0]},
+    {"text": "穿过绿色丘陵的公路", "target": "city_life.mp4", "time_range": [2.0, 4.0]},
+    {"text": "新鲜的草莓", "target": "city_life.mp4", "time_range": [4.0, 6.0]},
+    {"text": "红唇女性面部特写", "target": "city_life.mp4", "time_range": [6.0, 8.0]}
+  ]
+}

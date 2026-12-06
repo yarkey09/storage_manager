@@ -1,0 +1,20 @@
+{
+  "name": "cubby-experiments",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cubby storage orchestration service, capabilities and GUI client",
+  "scripts": {
+    "start": "npm --prefix node start",
+    "demo:node": "npm --prefix node start",
+    "demo:algo": "cd algo/vision_clip && .venv/bin/python -m vision_clip debug",
+    "start:calculate": "npm --prefix calculate start",
+    "start:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "check": "npm --prefix node run check && npm --prefix calculate run check && npm --prefix client run check",
+    "test": "npm --prefix node test && npm --prefix calculate test"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

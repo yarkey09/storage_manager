@@ -1,0 +1,17 @@
+{
+  "name": "@cubby/node-baidu-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cubby Baidu Netdisk provider validation module (OAuth, list, upload, verify, download)",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/",
+    "lab": "node bin/lab.js",
+    "live": "node bin/lab.js live --read-only",
+    "check": "node --check index.js && node --check src/provider.js && node --check src/http.js && node --check src/config-store.js && node --check bin/lab.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

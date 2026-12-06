@@ -1,0 +1,8 @@
+# 独立模块的大文件与运行产物
+.venv/
+models/
+samples/
+output/
+__pycache__/
+*.pyc
+.DS_Store

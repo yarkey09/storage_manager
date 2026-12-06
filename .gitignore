@@ -1,0 +1,35 @@
+# Local tooling and generated previews
+.DS_Store
+.trae/
+/.screenshots/
+/.trae-html-share-packages/
+/diagrams/
+
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.tsbuildinfo
+
+# Local application state and credentials
+.data/
+.runtime/
+.cubby/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+.env
+.env.*
+!.env.example
+.npmrc
+
+# Logs and temporary files
+*.log
+*.tmp
