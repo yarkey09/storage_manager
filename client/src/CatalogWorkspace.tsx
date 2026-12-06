@@ -64,10 +64,76 @@ export function FileDetails({ file, nodeName, onClose }: { file: CatalogFile; no
   const [previewError, setPreviewError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  const [videoFrameShown, setVideoFrameShown] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [cloudImage, setCloudImage] = useState<{ url: string; src: string; quality: string | null } | null>(null);
+  const originalRequest = useRef<AbortController | null>(null);
+  const originalObjectUrl = useRef<string | null>(null);
+  const [originalSrc, setOriginalSrc] = useState<string | null>(null);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [loadingOriginal, setLoadingOriginal] = useState(false);
+  const [needsICloud, setNeedsICloud] = useState(false);
+  const [originalError, setOriginalError] = useState('');
   const photos = file.sourceType === 'photos';
   const baidu = file.sourceType === 'baidu';
+  const baiduImage = baidu && file.mediaType === 'image';
   const previewUrl = mediaContentUrl(file.id, file.mediaType === 'video' ? file.timestampS : undefined, attempt || downloaded);
+  const currentCloudImage = cloudImage?.url === previewUrl ? cloudImage : null;
+  const imageSrc = baiduImage ? currentCloudImage?.src : previewUrl;
+  const imageQuality = baiduImage ? currentCloudImage?.quality : photos ? 'reduced' : 'original';
+  const qualityLabel = failed ? null : file.mediaType === 'video' && videoFrameShown ? '原视频'
+    : file.mediaType === 'image' && loaded
+      ? showOriginal || imageQuality === 'original' ? '原图' : imageQuality === 'reduced' ? '低清图' : null
+      : null;
+  const viewOriginal = async (allowICloud = false) => {
+    if (originalRequest.current) return;
+    setOriginalError('');
+    setNeedsICloud(false);
+    if (originalSrc) {
+      setShowOriginal(true);
+      return;
+    }
+    const controller = new AbortController();
+    originalRequest.current = controller;
+    const { signal } = controller;
+    setLoadingOriginal(true);
+    let objectUrl: string | undefined;
+    try {
+      if (allowICloud) await api.downloadPhotosPreview(file.id, true, signal);
+      const response = await fetch(mediaContentUrl(file.id, undefined, false, true), {
+        signal: baidu ? AbortSignal.any([signal, AbortSignal.timeout(45_000)]) : signal,
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        if (photos && !allowICloud && body.error === 'PHOTOS_LOCAL_MEDIA_UNAVAILABLE') {
+          if (!signal.aborted) setNeedsICloud(true);
+          return;
+        }
+        throw new Error(body.message || '无法加载原图');
+      }
+      if (response.headers.get('X-Cubby-Media-Quality') !== 'original') throw new Error('未能取得原图');
+      const image = await response.blob();
+      if (signal.aborted) return;
+      objectUrl = URL.createObjectURL(image);
+      const candidate = new Image();
+      candidate.src = objectUrl;
+      await candidate.decode().catch(() => { throw new Error('当前浏览器无法显示此原图'); });
+      if (signal.aborted) return;
+      originalObjectUrl.current = objectUrl;
+      setOriginalSrc(objectUrl);
+      setShowOriginal(true);
+      objectUrl = undefined;
+    } catch (error) {
+      if (!signal.aborted) {
+        setOriginalError(error instanceof Error && !['TimeoutError', 'TypeError'].includes(error.name)
+          ? error.message : '无法加载原图，请重试');
+      }
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      originalRequest.current = null;
+      if (!signal.aborted) setLoadingOriginal(false);
+    }
+  };
   const download = async () => {
     setDownloading(true);
     setPreviewError('');
@@ -82,6 +148,33 @@ export function FileDetails({ file, nodeName, onClose }: { file: CatalogFile; no
     }
   };
   useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => () => {
+    originalRequest.current?.abort();
+    if (originalObjectUrl.current) URL.revokeObjectURL(originalObjectUrl.current);
+  }, []);
+  useEffect(() => {
+    if (!baiduImage || failed) return;
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void (async () => {
+      try {
+        const response = await fetch(previewUrl, { signal: controller.signal });
+        if (!response.ok) throw new Error('无法加载百度网盘预览');
+        const image = await response.blob();
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(image);
+        setCloudImage({ url: previewUrl, src: objectUrl, quality: response.headers.get('X-Cubby-Media-Quality') });
+      } catch {
+        if (controller.signal.aborted) return;
+        setPreviewError('无法加载百度网盘预览');
+        setFailed(true);
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [baiduImage, previewUrl, failed]);
   useEffect(() => {
     if (!baidu || !file.mediaType || failed || (loaded && !buffering)) return;
     const timer = window.setTimeout(() => {
@@ -94,6 +187,7 @@ export function FileDetails({ file, nodeName, onClose }: { file: CatalogFile; no
     setAttempt((current) => current + 1);
     setLoaded(false);
     setBuffering(false);
+    setVideoFrameShown(false);
     setFailed(false);
     setPreviewError('');
   };
@@ -105,6 +199,17 @@ export function FileDetails({ file, nodeName, onClose }: { file: CatalogFile; no
     <dialog className="catalog-dialog" ref={dialog} aria-labelledby="catalog-file-name" onClose={onClose}>
       <header>
         <h2 id="catalog-file-name">{file.name}</h2>
+        {qualityLabel && (
+          <div className="catalog-preview-controls">
+            <span className="catalog-preview-quality" role="status">{qualityLabel}</span>
+            {(qualityLabel === '低清图' || showOriginal) && (
+              <button type="button" className="secondary-button" disabled={loadingOriginal}
+                onClick={() => showOriginal ? setShowOriginal(false) : void viewOriginal()}>
+                {loadingOriginal ? '正在加载原图…' : showOriginal ? '返回低清图' : '查看原图'}
+              </button>
+            )}
+          </div>
+        )}
         <button className="icon-button" aria-label="关闭详情" onClick={() => dialog.current?.close()}><X size={18} /></button>
       </header>
       {file.mediaType && (
@@ -120,16 +225,31 @@ export function FileDetails({ file, nodeName, onClose }: { file: CatalogFile; no
             <video controls playsInline preload="metadata" aria-label={file.name}
               poster={baidu ? catalogThumbnailUrl(file.id) : undefined} src={previewUrl}
               onLoadedMetadata={() => setLoaded(true)} onWaiting={() => setBuffering(true)}
-              onPlaying={() => setBuffering(false)} onCanPlay={() => setBuffering(false)} onPause={() => setBuffering(false)}
+              onLoadedData={() => { if (!baidu) setVideoFrameShown(true); }}
+              onPlaying={() => { setVideoFrameShown(true); setBuffering(false); }}
+              onCanPlay={() => setBuffering(false)} onPause={() => setBuffering(false)}
               onError={(event) => mediaError(event.currentTarget.error?.code === 4)} />
-          ) : (
-            <img alt={file.name} src={previewUrl} onLoad={() => setLoaded(true)} onError={() => mediaError()} />
+          ) : imageSrc && (
+            <img alt={file.name} src={showOriginal && originalSrc ? originalSrc : imageSrc}
+              onLoad={() => setLoaded(true)} onError={() => {
+                if (showOriginal) {
+                  setShowOriginal(false);
+                  setOriginalError('当前浏览器无法显示此原图');
+                } else mediaError();
+              }} />
           )}
           {baidu && !failed && (!loaded || buffering) && (
             <div className="catalog-preview-loading" role="status">
               <span><LoaderCircle size={16} className="spin" />{buffering && loaded ? '正在缓冲视频…' : '正在加载百度网盘预览…'}</span>
             </div>
           )}
+        </div>
+      )}
+      {!failed && (needsICloud || originalError) && (
+        <div className="catalog-original-message">
+          {needsICloud && <button type="button" className="secondary-button"
+            onClick={() => void viewOriginal(true)}>从 iCloud 下载原图</button>}
+          {originalError && <span role="alert">{originalError}</span>}
         </div>
       )}
       <dl>

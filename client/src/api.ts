@@ -29,8 +29,11 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
-export function mediaContentUrl(fileId: string, timestampS?: number, retry: boolean | number = false) {
-  const base = `${API_BASE}/api/media/files/${encodeURIComponent(fileId)}/content${retry ? `?retry=${Number(retry)}` : ''}`;
+export function mediaContentUrl(fileId: string, timestampS?: number, retry: boolean | number = false, original = false) {
+  const query = new URLSearchParams();
+  if (retry) query.set('retry', String(Number(retry)));
+  if (original) query.set('quality', 'original');
+  const base = `${API_BASE}/api/media/files/${encodeURIComponent(fileId)}/content${query.size ? `?${query}` : ''}`;
   return timestampS == null ? base : `${base}#t=${Math.max(0, timestampS)}`;
 }
 
@@ -163,10 +166,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mediaType, retry, downloadPhotosOriginal }),
     }),
-  downloadPhotosPreview: (fileId: string) =>
+  downloadPhotosPreview: (fileId: string, original = false, signal?: AbortSignal) =>
     request<{ ready: boolean }>(`/api/media/files/${encodeURIComponent(fileId)}/content`, {
       method: 'POST',
-      body: JSON.stringify({ downloadPhotosOriginal: true }),
+      body: JSON.stringify({ downloadPhotosOriginal: true, original }),
+      signal,
     }),
   configureNode: (id: string, config: Record<string, string>) =>
     request<NodeStatus>(`/api/nodes/${encodeURIComponent(id)}/config`, {
@@ -208,8 +212,8 @@ export const api = {
     }),
   cleanup: (category: CleanupCategory, nodeId: string, minBytes: number, offset: number, limit: number, refresh: boolean, signal: AbortSignal) =>
     request<CleanupPage>(`/api/cleanup?${new URLSearchParams({
-      category, nodeId, minBytes: String(minBytes), offset: String(offset), limit: String(limit), refresh: String(refresh),
-    })}`, { signal }),
+      category, nodeId, minBytes: String(minBytes), offset: String(offset), limit: String(limit),
+    })}`, { method: refresh ? 'POST' : 'GET', signal }),
   mediaTags: (refresh: boolean, signal: AbortSignal) =>
     request<MediaTagList>(`/api/media/tags${refresh ? '?refresh=true' : ''}`, { signal }),
   editMediaTag: (method: 'POST' | 'PATCH' | 'DELETE', name: string, newName?: string) =>

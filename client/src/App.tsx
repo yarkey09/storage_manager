@@ -305,7 +305,7 @@ const inventoryPhaseLabels = {
   queued: '目录清单排队中',
   checking: '正在检查目录连接',
   listing: '正在读取目录清单',
-  saving: '正在保存清单与 MD5',
+  saving: '正在保存目录清单',
   publishing: '正在回传节点数据库',
   done: '目录清单读取完成',
 };
@@ -329,8 +329,11 @@ function inventoryActivity(tree?: DirectoryTopology, path?: string, hasStats = f
   }
   if (path !== undefined) {
     if (error) return { text: '清单读取失败', error, tone: 'failed' };
-    if (tree.state === 'running' && progress?.path === path && !['queued', 'checking'].includes(progress.phase)) {
-      return { text: step, tone: 'running', detail: `已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个直属文件` };
+    const activity = progress?.activeDirectories ? progress.activeDirectories[path]
+      : progress?.path === path && !['queued', 'checking'].includes(progress.phase) ? progress : undefined;
+    if (tree.state === 'running' && activity) {
+      return { text: inventoryPhaseLabels[activity.phase], tone: 'running',
+        detail: `已读取 ${activity.listedFiles.toLocaleString('zh-CN')} 个直属文件` };
     }
     if (tree.state === 'running' && !hasStats) return { text: hasListing ? '清单未保存' : '等待目录统计', tone: 'pending' };
     return {};
@@ -992,7 +995,9 @@ function App() {
           expanded: rootExpanded,
           count: rootChildren || undefined,
           discovering: (tree?.state === 'running' && (!tree.inventoryProgress ||
-            (tree.inventoryProgress.path === '' && ['queued', 'checking', 'listing'].includes(tree.inventoryProgress.phase))))
+            (tree.inventoryProgress.activeDirectories
+              ? ['checking', 'listing'].includes(tree.inventoryProgress.activeDirectories['']?.phase)
+              : (tree.inventoryProgress.path === '' && ['queued', 'checking', 'listing'].includes(tree.inventoryProgress.phase)))))
             || (rootExpanded && !tree && focusBranchId === node.id),
           error: tree?.error,
           retry,
@@ -2433,6 +2438,7 @@ function FileRowThumbnail({ kind, mediaType, src }: {
 const taskTitles: Record<BackgroundTask['type'], string> = {
   cloud_inventory: '获取网盘文件信息',
   inventory: '扫描本地文件',
+  fingerprint: '获取或计算 MD5',
   duplicates: '扫描重复文件',
   media_analysis: '计算 CLIP 与智能分类',
   publish: '回传节点数据库',
@@ -2502,7 +2508,8 @@ function BackgroundTaskWorkspace({
                 return (
                 <tr key={task.id}>
                   <td>
-                    <strong>{taskTitles[task.type]}</strong>
+                    <strong>{task.type === 'media_analysis' && task.mediaType
+                      ? `计算${task.mediaType === 'image' ? '图片' : '视频'} CLIP 与标签` : taskTitles[task.type]}</strong>
                     {task.mediaType && <div className="task-subline">{task.mediaType === 'image' ? '图片' : '视频'}</div>}
                     {task.type === 'transfer' && active && <div className="task-subline">手动状态</div>}
                   </td>

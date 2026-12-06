@@ -50,7 +50,7 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 - `GET /api/background-tasks`：返回进行中的后台操作、最近 300 条已结束的操作和节点间传输任务。服务重启时把上次未完成的后台操作标记为中断。
 - `GET|PATCH|DELETE /api/graph/edges/:id`：删线时把任务从连线解绑，未完成的任务标记为已取消；删除节点时移除引用该节点的任务记录。
 - `GET|PUT /api/nodes/:id/config`
-- `GET /api/nodes/:id/content?start=0&limit=80`：只读一页，返回 `nextStart`，为 `null` 时表示末页。对 `start=0` 使用 `POST` 会先返回首屏，并在后台复用首批数据完成清单与拓扑更新；本地缺失的 MD5 随后补齐，不启动媒体分析或网盘回传。首屏返回 `cached: true` 时，后续页带 `cached=1` 继续读取同一份本机清单。
+- `GET /api/nodes/:id/content?start=0&limit=80`：只读一页，返回 `nextStart`，为 `null` 时表示末页。对 `start=0` 使用 `POST` 会先返回首屏，并在后台复用首批数据完成清单与拓扑更新；随后由全局调度补齐缺失项。首屏返回 `cached: true` 时，后续页带 `cached=1` 继续读取同一份本机清单。
 - `POST /api/nodes/:id/content-index`：传入本页文件 `paths`，返回本页的指纹和分析结果以及所属清单的汇总。
 - `POST /api/nodes`（验证访问后原子创建节点）
 - `POST /api/nodes/:id/directories`：后台发现或重新读取子目录；不计算指纹、不分析媒体、不回传数据库。
@@ -74,12 +74,16 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 - `POST /api/duplicates/pages/refresh`：手动检查并返回第一页；指定 `?nodeId=…` 时只比对该节点的文件。
 - `GET /api/duplicates/pages?nodeId=…`：读取该范围缓存的结果第一页。使用 `snapshot=…&offset=…` 翻阅结果页，`mediaType=image|video|other` 筛选重复组，`group=…` 翻阅组内副本。读取缓存不会启动检查。
 - `POST /api/duplicates/keep-base`：确认后清理一组本地重复文件。提交 `confirmed: true`、`snapshotId`、`groupId`、`baseId`、`copyCount` 和当前结果页的 `offset`。后端按整组校验并删除副本，返回保留下来的结果页与已删除、未删除数量。
-- `GET /api/cleanup?category=quality|screenshots|large`：从现有文件清单筛选清理候选，可按节点和最小字节数过滤。
+- `GET /api/cleanup?category=quality|screenshots|large`：分页读取缓存，按分类、节点和超大文件的大小门槛区分。无缓存时 `checkedAt` 为 `null`。
+- `POST /api/cleanup?category=quality|screenshots|large`：从现有清单生成并保存一份检查结果。空结果也会保存；切换分类或筛选、翻页及重启后均可直接读取。
+
+本地文件中，只有文件名以 `._` 开头且文件头确认为 AppleDouble 的条目才会从查重和清理候选中排除。读取旧查重缓存时，只校验其中可能属于 AppleDouble 的条目，不重新扫描目录或计算指纹，不修改原文件。
 - `GET|POST /api/sync-tasks`
 - `PATCH /api/sync-tasks/:id`
 - `POST /api/media/index`
 - `POST /api/media/search`
-- `GET|HEAD /api/media/files/:fileId/content`（只读媒体预览，支持 Range）
+- `GET|HEAD /api/media/files/:fileId/content`（只读媒体预览，支持 Range；`?quality=original` 读取原图，实际画质由 `X-Cubby-Media-Quality` 标明）
+- `POST /api/media/files/:fileId/content`（系统图库：明确传入 `downloadPhotosOriginal: true` 后允许从 iCloud 读取；另传 `original: true` 准备原图）
 
 `GET /api/nodes/:id/config` 只返回连接 ID 与节点目录，不返回凭据和令牌。
 `POST /api/graph/nodes` 不允许绕过访问验证直接创建节点。
@@ -94,9 +98,10 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 
 「智能分类」使用与 CLIP 相同的内置词表，未关联文件的类别也会以 0 显示。选中类别可跨节点浏览关联文件。新建、改名和删除只作用于分类的管理结果，不改变 CLIP 的候选词。
 
-服务启动或新建、重新启用存储节点时，后台逐目录写入直属文件清单与可用的 MD5，文件数随结果更新。百度网盘复用分页列表返回的 MD5，不拉取媒体原件；本地未变更的文件复用已有指纹。可手动重新扫描指定目录或重试失败项。
-全局搜索合并文件名与路径、媒体标签、CLIP 向量的排名；精确文件名优先，CLIP 不可用时仍可按名称、路径和标签检索。百度节点有本机缓存时直接使用，没有缓存时尝试加载远端 SQLite 快照。浏览和搜索不会自动启动扫描或媒体分析。
-「分析图片」和「分析视频」分别手动启动，只处理节点根目录直属的图片或视频。子目录仍可浏览、扫描文件清单和记录 MD5；以前保存的媒体分析结果仍保留。百度网盘图片优先取服务端返回的 850×580 档预览，必要时尝试更小的档位；预览失效会刷新目录链接，取不到时记录失败，不下载图片原件。视频仍逐个下载并抽帧。
+服务运行时，每个目录独立按顺序执行：获取文件清单 → 获取或计算 MD5 → 图片 CLIP 与标签 → 视频 CLIP 与标签。等待或执行中的后台任务少于 5 条时，优先补排在前面且现在能启动的任务；其他目录尚未完成或正在等待重试时，有空位的目录可以继续自己的下一阶段。父目录清单保存后，已发现的子目录也可单独调度。失败任务至少间隔 60 秒再尝试，已保存的结果会复用。节点也保留手动扫描、分析和重试入口。
+百度网盘使用列表或文件元数据中的 MD5，不为计算 MD5 下载原件；本地磁盘计算缺失的指纹。系统图库只使用本机已有原件计算 MD5，自动任务不会从 iCloud 下载原件。
+全局搜索合并文件名与路径、媒体标签、CLIP 向量的排名；精确文件名优先，CLIP 不可用时仍可按名称、路径和标签检索。百度节点有本机缓存时直接使用，没有缓存时尝试加载远端 SQLite 快照。
+每条媒体分析任务只处理对应节点或子目录的直属图片或视频。百度网盘图片优先取服务端返回的 850×580 档预览，取不到时记录失败，不下载图片原件。视频仍逐个下载并抽帧。
 成功的结果随处理写入本机 SQLite；单文件失败可以重试，服务中断后可继续补齐。
 只有包含 CLIP 与标签分析结果的节点数据库才回传。回传前，目录的直属文件清单和 MD5 必须齐全，所有直属图片与视频必须完成分析。分析成功但没有匹配标签的文件也算完成。只有清单和 MD5 的数据库、以及尚未分析完的数据库保存在本机。自动盘点先扫完目录，再回传符合条件且有变化的数据库；手动回传遵守相同条件。
 首次读取该目录时，如果网盘已有这份快照，Cubby 会还原文件清单、MD5、CLIP 向量和媒体标签，即使是在新设备或使用新的授权连接。

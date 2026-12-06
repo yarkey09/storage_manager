@@ -36,7 +36,7 @@ const MEDIA_MIME = {
 };
 
 const repository = await CalculateRepository.open(DATABASE_FILE);
-const service = new CalculateService(repository, { automaticInventory: true });
+const service = new CalculateService(repository, { automaticScheduling: true });
 
 class HttpError extends Error {
   constructor(message, status = 400, code = 'REQUEST_FAILED', details = null) {
@@ -109,11 +109,13 @@ function decodeId(value, label = '资源 ID') {
 }
 
 async function sendMedia(req, res, media) {
+  const quality = { 'X-Cubby-Media-Quality': media.quality };
   if (media.previewImage) {
     const { type, bytes } = media.previewImage;
     res.writeHead(200, {
       'Content-Type': type, 'Content-Length': bytes.length,
       'Cache-Control': 'private, max-age=60', 'X-Content-Type-Options': 'nosniff',
+      ...quality,
     });
     res.end(req.method === 'HEAD' ? undefined : bytes);
     return;
@@ -125,6 +127,7 @@ async function sendMedia(req, res, media) {
       'Content-Type': mime || 'application/octet-stream',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...quality,
     };
     if (!response) {
       headers['Content-Length'] = media.remoteSize;
@@ -193,6 +196,7 @@ async function sendMedia(req, res, media) {
     'Accept-Ranges': 'bytes',
     'Cache-Control': media.privatePreview ? 'private, no-store' : 'private, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
+    ...quality,
   };
   if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${info.size}`;
   res.writeHead(status, headers);
@@ -323,7 +327,7 @@ async function handleNodes(req, res, url) {
   const nodeId = decodeId(match[1], '节点 ID');
   const operation = match[2];
   if (operation === 'directories' && req.method === 'POST') {
-    service.startDirectoryDiscovery(nodeId);
+    service.refreshDirectoryDiscovery(nodeId);
     sendJson(res, 202, { directories: service.directoryTopologies() });
     return;
   }
@@ -487,18 +491,18 @@ async function handleDomain(req, res, url) {
     sendJson(res, 200, service.listBackgroundTasks());
     return;
   }
-  if (url.pathname === '/api/cleanup' && req.method === 'GET') {
+  if (url.pathname === '/api/cleanup' && ['GET', 'POST'].includes(req.method)) {
     const category = url.searchParams.get('category');
     const minBytes = Number(url.searchParams.get('minBytes') ?? 1024 ** 3);
     if (!['quality', 'screenshots', 'large'].includes(category) || !Number.isSafeInteger(minBytes) || minBytes < 1) {
       throw new HttpError('清理类型或大小门槛无效', 400, 'INVALID_CLEANUP_FILTER');
     }
-    sendJson(res, 200, await service.browseCleanup({
+    const options = {
       category, minBytes, nodeId: url.searchParams.get('nodeId'),
       limit: Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get('limit')) || 40))),
       offset: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0))),
-      refresh: url.searchParams.get('refresh') === 'true',
-    }));
+    };
+    sendJson(res, 200, await (req.method === 'POST' ? service.refreshCleanup(options) : service.cachedCleanup(options)));
     return;
   }
   if (url.pathname === '/api/cleanup/delete-file' && req.method === 'POST') {
@@ -609,6 +613,7 @@ async function handleDomain(req, res, url) {
     const offset = Number(url.searchParams.get('offset') ?? 0);
     if (!Number.isSafeInteger(offset) || offset < 0) throw new HttpError('页码无效', 400, 'INVALID_OFFSET');
     const group = url.searchParams.get('group');
+    await service.filterCachedAppleDouble(snapshot, url.searchParams.get('nodeId') || null);
     const result = group ? service.duplicateGroupPage(snapshot, group, offset)
       : service.duplicateResultsPage(snapshot, offset, url.searchParams.get('nodeId') || null, mediaType);
     if (!result && (snapshot || group)) throw new HttpError('当前结果已更新，请重新打开页面读取', 409, 'DUPLICATE_RESULTS_EXPIRED');
@@ -675,7 +680,9 @@ async function handleDomain(req, res, url) {
       }
       const input = await readJson(req);
       if (input?.downloadPhotosOriginal !== true) throw new HttpError('请确认是否从 iCloud 下载', 400);
-      await service.prepareMediaContent(fileId, { downloadPhotosOriginal: true });
+      await service.prepareMediaContent(fileId, {
+        downloadPhotosOriginal: true, original: input.original === true,
+      });
       sendJson(res, 200, { ready: true });
     } else {
       const controller = new AbortController();
@@ -686,6 +693,7 @@ async function handleDomain(req, res, url) {
       }
       await sendMedia(req, res, await service.prepareMediaContent(fileId, {
         range, signal: controller.signal, head: req.method === 'HEAD',
+        original: url.searchParams.get('quality') === 'original',
       }));
     }
     return;

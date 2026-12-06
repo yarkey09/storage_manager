@@ -66,16 +66,27 @@ export async function assertDuplicateFileCurrent(file) {
     || !sameVersion(file.version, await lstat(file.absolute, { bigint: true }))) throw changed();
 }
 
+async function unlinkVerifiedPath(file) {
+  try {
+    await unlink(file.absolute);
+  } catch (error) {
+    // Keep deletion errors distinct from the read-only checks immediately before unlink.
+    throw Object.assign(new Error('删除文件失败', { cause: error }), {
+      code: error.code, cleanupOperation: 'unlink',
+    });
+  }
+}
+
 export async function unlinkDuplicateCopy(base, copy) {
   if (base.version.dev === copy.version.dev && base.version.ino === copy.version.ino) {
     throw new Error('该副本与基准文件指向同一个文件，已停止清理');
   }
   await assertDuplicateFileCurrent(copy);
   await assertDuplicateFileCurrent(base);
-  await unlink(copy.absolute);
+  await unlinkVerifiedPath(copy);
 }
 
 export async function unlinkLocalFile(file) {
   await assertDuplicateFileCurrent(file);
-  await unlink(file.absolute);
+  await unlinkVerifiedPath(file);
 }

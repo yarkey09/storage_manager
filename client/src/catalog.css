@@ -99,7 +99,10 @@
 }
 .catalog-dialog::backdrop { background: rgb(25 28 24 / 55%); }
 .catalog-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; }
-.catalog-dialog h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.catalog-dialog h2 { margin: 0; margin-inline-end: auto; font-size: 16px; overflow-wrap: anywhere; }
+.catalog-preview-controls { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+.catalog-original-message { display: flex; justify-content: center; padding: 8px 16px; font-size: 13px; }
+.catalog-preview-quality { flex: none; padding: 3px 8px; border-radius: 4px; background: var(--surface-2); color: var(--ink); font-size: 12px; }
 .catalog-preview { display: grid; position: relative; place-items: center; min-height: 120px; background: var(--surface-2); }
 .catalog-preview img, .catalog-preview video { display: block; max-width: 100%; max-height: 62dvh; }
 .catalog-preview-loading { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }

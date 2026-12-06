@@ -156,9 +156,20 @@ export class BaiduNode extends IoNode {
     }
   }
 
-  async fingerprint(path) {
+  async fingerprint(path, { entry } = {}) {
     this.assertCapability('fingerprint');
-    const entry = await this.stat(path);
+    if (entry?.raw?.fs_id) {
+      try {
+        const meta = await this.provider.verify({ fsId: entry.raw.fs_id, path, size: entry.size });
+        if (meta.path !== path) {
+          throw nodeError(IO_NODE_ERROR_CODES.NOT_FOUND, '网盘文件位置已改变', { nodeId: this.id, operation: 'fingerprint' });
+        }
+        return { size: meta.size, md5: meta.md5, contentHash: null, algorithm: meta.md5 ? 'md5' : null };
+      } catch (error) {
+        throw this.#mapError(error, 'fingerprint');
+      }
+    }
+    entry ??= await this.stat(path);
     return {
       size: entry.size,
       md5: entry.md5,

@@ -59,6 +59,7 @@ export type DirectoryTopology = {
     completed: number;
     listedFiles: number;
     publishStep?: string;
+    activeDirectories?: Record<string, { phase: 'checking' | 'listing' | 'saving'; listedFiles: number }>;
   };
 };
 
@@ -101,7 +102,7 @@ export type MountedVolume = { name: string; path: string; nodes: StorageBinding[
 
 export interface BackgroundTask {
   id: string;
-  type: 'cloud_inventory' | 'inventory' | 'duplicates' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
+  type: 'cloud_inventory' | 'inventory' | 'fingerprint' | 'duplicates' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
   state: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'interrupted' | 'cancelled' | 'draft';
   nodeId: string | null;
   nodeName: string | null;
@@ -198,6 +199,8 @@ export interface CleanupFile extends CatalogFile, CleanupDeleteTarget {
 }
 
 export interface CleanupPage extends CatalogPage {
+  checkedAt: string | null;
+  offset: number;
   files: CleanupFile[];
   nodes: (CatalogPage['nodes'][number] & { nodePath?: string })[];
 }

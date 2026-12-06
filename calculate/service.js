@@ -8,6 +8,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } fr
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createDefaultRegistry } from '../node/index.js';
+import { isMacVolumeMetadataPath } from '../node/folder/index.js';
 import { MacPhotosBridge, SYSTEM_PHOTOS_ID, SYSTEM_PHOTOS_NAME } from '../node/photos/index.js';
 import {
   BaiduProvider,
@@ -18,6 +19,7 @@ import { GRAPH_ERROR_CODES, graphError } from './core/errors.js';
 import { NodeGraph } from './graph/node-graph.js';
 import { CalculateRepository } from './state/repository.js';
 import { duplicateRootIdentity, unlinkDuplicateCopy, unlinkLocalFile, verifyDuplicateFile, verifyLocalFile } from './system/duplicate-file.js';
+import { isAppleDoublePath, readAppleDouble } from './system/apple-double.js';
 import { folderIdentity, listMountedVolumes } from './system/folder-picker.js';
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp']);
@@ -38,6 +40,10 @@ const CATALOG_CLIP_MIN_SCORE = new Map([...CLIP_MODEL_VARIANTS.keys()].map((mode
 const NODE_INDEX_DIRECTORY = '.cubby';
 const NODE_INDEX_FILENAME = 'node.sqlite';
 const CLOUD_INDEX_VERIFY_TIMEOUT_MS = 300_000;
+const AUTO_TASK_LIMIT = 5;
+const AUTO_CHECK_MS = 5_000;
+const AUTO_RETRY_MS = 60_000;
+const AUTO_STAGES = ['inventory', 'fingerprint', 'image', 'video', 'publish'];
 const MEDIA_TAG_EDITS = 'media_tag_edits';
 const CLOUD_SYNC_MESSAGES = {
   BAIDU_NOT_AUTHORIZED: '百度授权已失效，请重新连接网盘',
@@ -132,6 +138,23 @@ function duplicateConflict(message) {
   return Object.assign(new Error(message), { code: 'DUPLICATE_CLEANUP_CONFLICT' });
 }
 
+function localCleanupError(error) {
+  const deleting = error.cleanupOperation === 'unlink';
+  if (error.code === 'ENOENT') return '文件或目录已不存在';
+  if (error.code === 'EROFS' && deleting) return '读取校验已通过，但磁盘处于只读状态，无法删除（EROFS）';
+  if (['EACCES', 'EPERM', 'EROFS'].includes(error.code)) {
+    return deleting
+      ? `读取校验已通过，但系统拒绝删除（${error.code}）`
+      : `读取校验时无法访问文件或目录（${error.code}）`;
+  }
+  if (error.code === GRAPH_ERROR_CODES.NODE_IN_USE) return error.message;
+  if (error.code) {
+    const code = /^E[A-Z0-9_]+$/.test(error.code) ? `（${error.code}）` : '';
+    return deleting ? `读取校验已通过，但系统未能删除文件${code}` : `无法完成文件校验，请检查节点状态${code}`;
+  }
+  return error.message;
+}
+
 function singleDeleteAvailability(type) {
   return type === 'folder' ? null : type === 'baidu' ? '百度网盘文件不支持删除'
     : type === 'photos' ? '系统图库文件不支持删除' : '存储节点已不可用';
@@ -139,6 +162,10 @@ function singleDeleteAvailability(type) {
 
 function cleanupVersion(file) {
   return createHash('sha256').update(JSON.stringify([file.id, file.size, file.modifiedAt, file.indexedAt])).digest('hex');
+}
+
+function cleanupScope({ category, nodeId, minBytes }) {
+  return JSON.stringify([category, nodeId || '', category === 'large' ? minBytes : 0]);
 }
 
 function baiduNodeId(connectionId, rootPath) {
@@ -279,6 +306,7 @@ export class CalculateService {
     mediaCacheRoot = join(tmpdir(), `cubby-media-cache-${process.pid}`),
     nodeIndexCacheRoot = join(dirname(repository.file), 'node-index-cache'),
     automaticInventory = false,
+    automaticScheduling = false,
   } = {}) {
     this.repository = repository;
     this.registry = registry;
@@ -289,10 +317,18 @@ export class CalculateService {
     this.clipQueryEncoder = clipQueryEncoder;
     this.queryVectors = new Map();
     this.catalogIndexAttempts = new Map();
+    this.cleanupRefreshes = new Map();
+    this.cleanupDeletionRevision = 0;
+    repository.discardUnpublishedCleanupCaches();
     this.thumbnailFetch = thumbnailFetch;
     this.mediaCacheRoot = mediaCacheRoot;
     this.nodeIndexCacheRoot = nodeIndexCacheRoot;
-    this.automaticInventory = automaticInventory;
+    this.automaticInventory = automaticInventory || automaticScheduling;
+    this.automaticScheduling = automaticScheduling;
+    this.automaticStarted = false;
+    this.automaticInventoryRequests = new Set();
+    this.automaticJobs = new Map();
+    this.automaticRetryAt = new Map();
     this.backgroundTasks = new Map();
     for (const task of repository.listBackgroundTasks(true)) {
       repository.saveBackgroundTask({
@@ -319,7 +355,21 @@ export class CalculateService {
     this.graph = NodeGraph.from(repository.loadGraph());
     this.#migrateLegacyBaiduNodes();
     this.#invalidateLegacyBaiduTokens();
+    const folderIds = new Set(this.graph.listNodes().filter(({ type }) => type === 'folder').map(({ id }) => id));
     for (const [id, snapshot] of this.directorySnapshots) {
+      if (folderIds.has(id)) {
+        snapshot.entries = snapshot.entries.filter(({ path }) => !isMacVolumeMetadataPath(path));
+        if (snapshot.inventoryErrors) {
+          const errors = Object.entries(snapshot.inventoryErrors);
+          const kept = errors.filter(([path]) => !isMacVolumeMetadataPath(path));
+          snapshot.inventoryErrors = Object.fromEntries(kept);
+          if (snapshot.state === 'partial' && errors.some(([path, message]) =>
+            isMacVolumeMetadataPath(path) && message === snapshot.error)) {
+            snapshot.error = kept[0]?.[1] ?? null;
+            if (!snapshot.error) snapshot.state = 'ready';
+          }
+        }
+      }
       this.#registerDirectoryScopes(id, snapshot.entries);
     }
     this.#mountAvailableFolderIndexes();
@@ -536,8 +586,11 @@ export class CalculateService {
       const root = status.root || config.rootPath;
       remotePath = posix.join(root, NODE_INDEX_DIRECTORY, NODE_INDEX_FILENAME);
       if (!useCachedBaidu && (!existsSync(file) || !this.repository.getStateMeta(`cloud-index:${file}`))) {
-        const restored = await this.#withBackgroundTask('restore', nodeId, '检查并下载网盘数据库', () =>
-          this.#restoreBaiduIndex(this.createIoNode(nodeId), remotePath, file, definition, root));
+        const restore = () => this.#restoreBaiduIndex(this.createIoNode(nodeId), remotePath, file, definition, root);
+        const inventoryRoot = this.directoryScopes.get(nodeId)?.rootId ?? nodeId;
+        // Restoring a saved snapshot inside an automatic scan is part of that scan's slot.
+        const restored = this.directoryRuns.get(inventoryRoot)?.activities
+          ? await restore() : await this.#withBackgroundTask('restore', nodeId, '检查并下载网盘数据库', restore);
         if (!restored && existingOnly && !existsSync(file)) return null;
       }
     }
@@ -663,18 +716,19 @@ export class CalculateService {
       if (!force && !stateChanged && now - lastSaved < 500) return;
       this.repository.saveBackgroundTask(task, !active);
       lastSaved = now;
+      if (!active) this.#scheduleAutomaticWork();
     };
     update({}, true);
     update.id = task.id;
     return update;
   }
 
-  async #withBackgroundTask(type, nodeId, phase, work) {
+  async #withBackgroundTask(type, nodeId, phase, work, terminal = () => ({})) {
     const update = this.#beginBackgroundTask(type, nodeId, { phase });
     update({ state: 'running' });
     try {
       const result = await work(update);
-      update({ state: 'completed', phase: null, current: null });
+      update({ state: 'completed', phase: null, current: null, ...terminal(result) });
       return result;
     } catch (error) {
       update({ state: 'failed', phase: null, error: error.message || '任务未完成' });
@@ -869,7 +923,9 @@ export class CalculateService {
       const snapshot = run
         ? { state: 'running', entries: this.#directoryEntries(run), error: null,
           inventoryErrors: Object.fromEntries(run.inventoryErrors),
-          ...(this.automaticInventory && { inventoryProgress: { ...run.progress } }) }
+          ...(this.automaticInventory && { inventoryProgress: { ...run.progress,
+            ...(run.activities && { activeDirectories: Object.fromEntries(run.activities) }),
+          } }) }
         : this.directorySnapshots.get(id);
       return snapshot ? [[id, {
         ...snapshot,
@@ -881,14 +937,311 @@ export class CalculateService {
 
   startAutomaticInventory() {
     if (!this.automaticInventory) return;
+    if (this.automaticScheduling && this.automaticStarted) return;
+    this.automaticStarted = this.automaticScheduling;
     for (const { id } of this.graph.listNodes()) {
-      if (this.repository.getNodeConfig(id)) this.startDirectoryDiscovery(id);
+      if (this.repository.getNodeConfig(id)) this.#requestDirectoryDiscovery(id);
     }
+    this.#scheduleAutomaticWork();
   }
 
   stopDirectoryDiscoveries() {
     this.directoryDiscoveriesStopped = true;
+    clearTimeout(this.automaticTimer);
+    this.automaticTimer = null;
+    for (const run of this.directoryRuns.values()) run.resolve?.();
     this.directoryRuns.clear();
+  }
+
+  refreshDirectoryDiscovery(nodeId) {
+    const node = this.graph.getNode(nodeId);
+    if (node.enabled && !this.directoryRuns.has(nodeId)) this.#requestDirectoryDiscovery(nodeId);
+  }
+
+  #requestDirectoryDiscovery(nodeId, status, firstPage) {
+    if (!this.automaticScheduling) return this.startDirectoryDiscovery(nodeId, status, firstPage);
+    // The requested directory may wait for a slot; check access and read a fresh page when it starts.
+    this.automaticInventoryRequests.add(nodeId);
+    this.automaticRetryAt.delete(`inventory:${nodeId}`);
+    this.#scheduleAutomaticWork();
+  }
+
+  #scheduleAutomaticWork(delay = 0) {
+    if (!this.automaticStarted || this.directoryDiscoveriesStopped || !this.repository.db.isOpen) return;
+    const due = Date.now() + delay;
+    if (this.automaticTimer && this.automaticTimerDue <= due) return;
+    clearTimeout(this.automaticTimer);
+    this.automaticTimerDue = due;
+    this.automaticTimer = setTimeout(() => {
+      this.automaticTimer = null;
+      try { this.#dispatchAutomaticWork(); }
+      catch (error) { console.error('后台任务调度失败', error); }
+      finally { this.#scheduleAutomaticWork(AUTO_CHECK_MS); }
+    }, delay);
+    this.automaticTimer.unref();
+  }
+
+  #dispatchAutomaticWork() {
+    const active = [...this.backgroundTasks.values()];
+    let slots = AUTO_TASK_LIMIT - active.length;
+    if (slots <= 0) return;
+    const roots = this.graph.listNodes().filter(({ id, enabled }) => enabled && this.repository.getNodeConfig(id));
+    const rootIds = new Set(roots.map(({ id }) => id));
+    for (const [id, run] of this.directoryRuns) {
+      if (run.pending && !rootIds.has(id)) {
+        this.directoryRuns.delete(id);
+        run.resolve();
+      }
+    }
+    for (const id of this.automaticInventoryRequests) {
+      if (!rootIds.has(id)) this.automaticInventoryRequests.delete(id);
+    }
+    const inventory = new Set(roots.filter(({ id }) => {
+      const snapshot = this.directorySnapshots.get(id);
+      return this.automaticInventoryRequests.has(id) || snapshot?.state !== 'ready'
+        || Object.keys(snapshot.inventoryErrors ?? {}).length > 0
+        || this.#indexRepository(id).getStateMeta('catalog_scope') !== 'direct';
+    }).map(({ id }) => id));
+    const candidates = new Map(AUTO_STAGES.map((stage) => [stage, []]));
+    const busy = new Set([...active.map(({ nodeId }) => nodeId), ...[...this.automaticJobs.values()].map(({ id }) => id)]);
+    const isBusy = (id) => busy.has(id) || this.indexWriters.has(id) || this.browsedInventories.has(id);
+    const failedPaths = new Map();
+    // Use the directory's own saved listing. A pending sibling or a different root cannot hold it back.
+    for (const id of this.#fileSourceIds()) {
+      const scope = this.directoryScopes.get(id);
+      const rootId = scope?.rootId ?? id;
+      if (!rootIds.has(rootId) || isBusy(id)) continue;
+      const node = this.getNode(id);
+      if (!node.enabled) continue;
+      const run = this.directoryRuns.get(rootId);
+      const snapshot = this.directorySnapshots.get(rootId);
+      const path = scope?.path ?? '';
+      if (run) {
+        if (!run.saved?.has(id)) continue;
+      } else {
+        if (this.automaticInventoryRequests.has(rootId) || !snapshot || snapshot.state === 'error') continue;
+        if (!failedPaths.has(rootId)) failedPaths.set(rootId, new Set(Object.keys(snapshot.inventoryErrors ?? {})));
+        const errors = failedPaths.get(rootId);
+        if (errors.has('')) continue;
+        let parent = path;
+        while (parent.includes('/') && !errors.has(parent)) parent = posix.dirname(parent);
+        if (errors.has(parent)) continue;
+      }
+      const index = this.#indexRepository(id);
+      const stats = this.#indexedFileStats(id);
+      if (!stats || index.getStateMeta('catalog_scope') !== 'direct') {
+        inventory.add(rootId);
+      } else if (stats.fingerprintedFiles < stats.files) {
+        candidates.get('fingerprint').push(id);
+      } else {
+        const nextMedia = stats.analyzedFiles < stats.mediaFiles
+          && index.nextUnanalyzedMediaType(id, this.getNodeConfig(id).rootPath, node.type === 'photos');
+        if (nextMedia) candidates.get(nextMedia).push(id);
+        else if (this.#canPublishCloudIndex(id)) candidates.get('publish').push(id);
+      }
+    }
+
+    const start = (id) => { busy.add(id); slots--; };
+    for (const stage of AUTO_STAGES) {
+      if (!slots) break;
+      if (stage === 'inventory') {
+        for (const id of inventory) {
+          if (!slots) break;
+          if (this.directoryRuns.has(id) || isBusy(id)
+            || (this.automaticRetryAt.get(`inventory:${id}`) ?? 0) > Date.now()) continue;
+          start(id);
+          this.#startAutomaticDirectoryDiscovery(id);
+        }
+        while (slots) {
+          const ready = [...this.directoryRuns.values()]
+            .filter((run) => run.pending?.length && rootIds.has(run.nodeId))
+            .sort((a, b) => a.active - b.active);
+          let launched = false;
+          for (const run of ready) {
+            const index = run.pending.findIndex(({ id }) => !isBusy(id));
+            if (index < 0) continue;
+            const [parent] = run.pending.splice(index, 1);
+            start(parent.id);
+            this.#runAutomaticDirectory(run, parent);
+            launched = true;
+            break;
+          }
+          if (!launched) break;
+        }
+        continue;
+      }
+      for (const id of new Set(candidates.get(stage))) {
+        if (slots <= 0) break;
+        const key = `${stage}:${id}`;
+        const run = this.directoryRuns.get(this.directoryScopes.get(id)?.rootId ?? id);
+        if (isBusy(id) || (run && !run.saved?.has(id))
+          || (this.automaticRetryAt.get(key) ?? 0) > Date.now()) continue;
+        start(id);
+        this.automaticJobs.set(key, { stage, id });
+        this.#runAutomaticWork(stage, id).catch(() => false).then((complete) => {
+          this.automaticJobs.delete(key);
+          // Recheck persisted results before retrying. Avoid hot loops on offline nodes and bad files.
+          if (complete) this.automaticRetryAt.delete(key);
+          else this.automaticRetryAt.set(key, Date.now() + AUTO_RETRY_MS);
+          this.#scheduleAutomaticWork();
+        });
+      }
+    }
+  }
+
+  async #runAutomaticWork(stage, id) {
+    if (stage === 'fingerprint') return !(await this.#fillMissingFingerprints(id)).failed;
+    if (stage === 'publish') {
+      await this.#writeNodeIndex(id, () => this.#publishWorkingIndex(id));
+      return !this.#canPublishCloudIndex(id);
+    }
+    await this.startMediaAnalysis(id, { mediaType: stage, automatic: true });
+    const analysis = await this.waitForMediaAnalysis(id, stage);
+    return analysis?.state === 'completed' && !analysis.failures.length;
+  }
+
+  #startAutomaticDirectoryDiscovery(nodeId) {
+    this.automaticInventoryRequests.delete(nodeId);
+    const run = this.#newDirectoryRun(nodeId);
+    Object.assign(run, { nodeId, pending: [], saved: new Set(), active: 0, activities: new Map(), visited: 0, error: null });
+    run.done = new Promise((resolve) => { run.resolve = resolve; });
+    this.directoryRuns.set(nodeId, run);
+    this.#runAutomaticDirectory(run, { id: nodeId, path: '', storagePath: '' });
+  }
+
+  #runAutomaticDirectory(run, parent) {
+    const { nodeId } = run;
+    const definition = this.graph.getNode(nodeId);
+    const photos = definition.type === 'photos';
+    const isCurrent = () => this.directoryRuns.get(nodeId) === run;
+    const update = this.#beginBackgroundTask(definition.type === 'baidu' ? 'cloud_inventory' : 'inventory', parent.id,
+      { current: parent.path || (photos ? '系统图库' : '根目录') });
+    run.active++;
+    const work = async () => {
+      const progress = (phase, listedFiles = 0, total = null) => {
+        const activity = { path: parent.path, phase, listedFiles };
+        run.activities.set(parent.path, activity);
+        Object.assign(run.progress, activity);
+        update({
+          state: 'running',
+          phase: { checking: photos ? '检查系统图库权限' : '检查目录访问权限',
+            listing: photos ? '读取系统图库' : '读取目录和文件信息', saving: '保存文件清单' }[phase],
+          progress: { done: listedFiles, total, unit: '文件' },
+        });
+      };
+      let listedFiles = 0;
+      try {
+        if (!parent.path) {
+          progress('checking');
+          const status = await this.#probeNodeStatus(nodeId);
+          if (!isCurrent()) return;
+          if (status.state !== 'ready') throw new Error(status.error || '节点目录不可访问');
+          run.node = this.createIoNode(nodeId);
+          run.root = definition.type === 'baidu' ? status.root : '';
+          parent.storagePath = run.root;
+        }
+        progress('listing');
+        const data = await this.#readInventoryDirectory(run.node, parent, null, isCurrent, () => {
+          if (++listedFiles % 100 === 0) progress('listing', listedFiles);
+        });
+        if (!data || !isCurrent()) return;
+        const { entries, listed } = data;
+        run.visited++;
+        run.branches.set(parent.path, entries);
+        const children = this.#registerDirectoryScopes(nodeId, entries);
+        if (this.getNode(parent.id).enabled) {
+          progress('saving', listedFiles, listedFiles);
+          await this.#writeNodeIndex(parent.id, () =>
+            this.#scanNode(parent.id, false, { listed, isCurrent }, undefined, { listingOnly: true }));
+        }
+        if (!isCurrent()) return;
+        run.saved.add(parent.id);
+        run.progress.completed++;
+        update({ state: 'completed', phase: null, progress: { done: listedFiles, total: listedFiles, unit: '文件' } });
+        // Discover children after the parent's database is saved, so legacy index migration cannot race a child writer.
+        for (const entry of children) {
+          if (this.directoryScopes.get(entry.id)?.rootId !== nodeId) continue;
+          run.pending.push({ id: entry.id, path: entry.path, storagePath: posix.join(run.root, entry.path) });
+          run.progress.discovered++;
+        }
+      } catch (cause) {
+        if (!isCurrent()) return;
+        const error = cause.message || '目录读取或保存失败';
+        run.error ||= error;
+        run.inventoryErrors.set(parent.path, error);
+        update({ state: 'failed', phase: null, error });
+      } finally {
+        run.activities.delete(parent.path);
+        if (run.progress.path === parent.path) {
+          Object.assign(run.progress, run.activities.values().next().value
+            ?? { path: '', phase: 'queued', listedFiles: 0 });
+        }
+        run.active--;
+        if (!isCurrent()) {
+          update({ state: 'cancelled', phase: null });
+        } else if (!run.active && (!run.pending.length || !this.graph.getNode(nodeId).enabled)) {
+          try {
+            if (this.graph.getNode(nodeId).enabled) this.#saveDirectoryRun(nodeId, run, run.visited, run.error);
+          } catch (error) {
+            run.error ||= error.message || '无法保存目录结构';
+            this.automaticInventoryRequests.add(nodeId);
+            console.error('保存目录结构失败', error);
+          } finally {
+            this.directoryRuns.delete(nodeId);
+            if (run.error) this.automaticRetryAt.set(`inventory:${nodeId}`, Date.now() + AUTO_RETRY_MS);
+            else this.automaticRetryAt.delete(`inventory:${nodeId}`);
+          }
+        }
+        if (!isCurrent()) run.resolve();
+        this.#scheduleAutomaticWork();
+      }
+    };
+    void work();
+  }
+
+  #newDirectoryRun(nodeId) {
+    const branches = new Map();
+    for (const entry of this.directorySnapshots.get(nodeId)?.entries || []) {
+      if (!branches.has(entry.parentPath)) branches.set(entry.parentPath, []);
+      branches.get(entry.parentPath).push(entry);
+    }
+    return { branches, inventoryErrors: new Map(), progress: {
+      phase: 'queued', path: '', discovered: 1, completed: 0, listedFiles: 0,
+    } };
+  }
+
+  async #readInventoryDirectory(node, parent, firstPage, isCurrent, onFile) {
+    const children = new Map();
+    const listed = [];
+    for await (const entry of this.#scanDirectory(node, parent.storagePath, firstPage)) {
+      if (!isCurrent()) return null;
+      if (!this.#isListedChild(entry, parent.storagePath, node.type)) continue;
+      if (entry.kind === 'file') onFile();
+      if (this.automaticInventory) listed.push(node.type === 'folder' ? { ...entry, path: entry.name } : entry);
+      if (entry.kind !== 'directory') continue;
+      const path = posix.join(parent.path, entry.name);
+      children.set(path, { name: entry.name, path, parentPath: parent.path });
+    }
+    const entries = [...children.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    return { entries, listed };
+  }
+
+  #saveDirectoryRun(nodeId, run, visited, error) {
+    const snapshot = {
+      state: error ? (visited ? 'partial' : 'error') : 'ready',
+      entries: this.#directoryEntries(run),
+      error,
+      ...(this.automaticInventory && {
+        inventoryErrors: Object.fromEntries(run.inventoryErrors),
+        inventoryProgress: { ...run.progress, phase: 'done' },
+      }),
+    };
+    for (const [id, scope] of this.directoryScopes) {
+      if (scope.rootId === nodeId) this.directoryScopes.delete(id);
+    }
+    this.#registerDirectoryScopes(nodeId, snapshot.entries);
+    if (this.repository.db.isOpen !== false) this.repository.saveDirectoryTopology(nodeId, snapshot);
+    this.directorySnapshots.set(nodeId, snapshot);
   }
 
   waitForDirectoryDiscovery(nodeId) {
@@ -899,14 +1252,7 @@ export class CalculateService {
     const definition = this.graph.getNode(nodeId);
     if (this.directoryDiscoveriesStopped || !definition.enabled || this.directoryRuns.has(nodeId)) return;
     const deferredPublishes = new Set();
-    const branches = new Map();
-    for (const entry of this.directorySnapshots.get(nodeId)?.entries || []) {
-      if (!branches.has(entry.parentPath)) branches.set(entry.parentPath, []);
-      branches.get(entry.parentPath).push(entry);
-    }
-    const run = { branches, inventoryErrors: new Map(), progress: {
-      phase: 'queued', path: '', discovered: 1, completed: 0, listedFiles: 0,
-    } };
+    const run = this.#newDirectoryRun(nodeId);
     const update = this.#beginBackgroundTask(definition.type === 'baidu' ? 'cloud_inventory' : 'inventory', nodeId,
       { phase: '等待扫描' });
     const report = (state, error = null) => update({
@@ -914,7 +1260,8 @@ export class CalculateService {
       phase: state === 'running' ? ({
         checking: definition.type === 'photos' ? '检查系统图库权限' : '检查目录访问权限',
         listing: definition.type === 'photos' ? '读取系统图库' : '读取目录和文件信息',
-        saving: definition.type === 'photos' ? '保存图库清单' : '保存文件清单与指纹',
+        saving: definition.type === 'photos' ? '保存图库清单'
+          : this.automaticScheduling ? '保存文件清单' : '保存文件清单与指纹',
       })[run.progress.phase] : null,
       current: state === 'running' ? run.progress.path || (definition.type === 'photos' ? '系统图库' : '根目录') : null,
       progress: definition.type === 'photos'
@@ -939,20 +1286,13 @@ export class CalculateService {
           const parent = queue[cursor];
           Object.assign(run.progress, { phase: 'listing', path: parent.path, listedFiles: 0 });
           report('running');
-          const listed = [];
+          let listed;
           try {
-            const children = new Map();
-            for await (const entry of this.#scanDirectory(node, parent.storagePath, cursor === 0 ? firstPage : null)) {
-              if (!isCurrent()) return;
-              // Only accept a direct child of the requested directory, including on remote listings.
-              if (!this.#isListedChild(entry, parent.storagePath, node.type)) continue;
-              if (entry.kind === 'file') run.progress.listedFiles++;
-              if (this.automaticInventory) listed.push(node.type === 'folder' ? { ...entry, path: entry.name } : entry);
-              if (entry.kind !== 'directory') continue;
-              const path = posix.join(parent.path, entry.name);
-              children.set(path, { name: entry.name, path, parentPath: parent.path });
-            }
-            const entries = [...children.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+            const data = await this.#readInventoryDirectory(node, parent, cursor === 0 ? firstPage : null, isCurrent,
+              () => { run.progress.listedFiles++; });
+            if (!data || !isCurrent()) return;
+            const { entries } = data;
+            listed = data.listed;
             run.branches.set(parent.path, entries);
             visited++;
             const registered = this.automaticInventory ? this.#registerDirectoryScopes(nodeId, entries) : entries;
@@ -972,13 +1312,14 @@ export class CalculateService {
                 run.progress.phase = 'saving';
                 report('running');
                 await this.#writeNodeIndex(parent.id, async () => {
-                  await this.#scanNode(parent.id, definition.type !== 'baidu', { listed, isCurrent });
-                  if (isCurrent() && this.#canPublishCloudIndex(parent.id)) deferredPublishes.add(parent.id);
+                  await this.#scanNode(parent.id, definition.type !== 'baidu', { listed, isCurrent }, undefined,
+                    { listingOnly: this.automaticScheduling });
+                  if (!this.automaticScheduling && isCurrent() && this.#canPublishCloudIndex(parent.id)) deferredPublishes.add(parent.id);
                 });
               }
             } catch (cause) {
               // A scan or analysis already holding the writer lock owns this directory's current results.
-              if (cause.code !== GRAPH_ERROR_CODES.NODE_IN_USE) {
+              if (this.automaticScheduling || cause.code !== GRAPH_ERROR_CODES.NODE_IN_USE) {
                 run.inventoryErrors.set(parent.path, cause.message || '无法保存文件清单');
               }
             }
@@ -990,21 +1331,7 @@ export class CalculateService {
         error = cause.message || '目录读取失败';
       }
       if (!isCurrent()) return;
-      const snapshot = {
-        state: error ? (visited ? 'partial' : 'error') : 'ready',
-        entries: this.#directoryEntries(run),
-        error,
-        ...(this.automaticInventory && {
-          inventoryErrors: Object.fromEntries(run.inventoryErrors),
-          inventoryProgress: { ...run.progress, phase: 'done' },
-        }),
-      };
-      for (const [id, scope] of this.directoryScopes) {
-        if (scope.rootId === nodeId) this.directoryScopes.delete(id);
-      }
-      this.#registerDirectoryScopes(nodeId, snapshot.entries);
-      if (this.repository.db.isOpen !== false) this.repository.saveDirectoryTopology(nodeId, snapshot);
-      this.directorySnapshots.set(nodeId, snapshot);
+      this.#saveDirectoryRun(nodeId, run, visited, error);
     };
     const work = (definition.type === 'baidu' ? this.baiduDirectoryQueue : Promise.resolve())
       .then(discover)
@@ -1028,7 +1355,7 @@ export class CalculateService {
     run.done = work;
     if (definition.type === 'baidu') {
       this.baiduDirectoryQueue = work;
-      if (this.automaticInventory) {
+      if (this.automaticInventory && !this.automaticScheduling) {
         // Finish listing and saving directories before spending bandwidth on SQLite snapshots.
         const publish = this.baiduPublishQueue.then(async () => {
           await work;
@@ -1056,7 +1383,11 @@ export class CalculateService {
   #pruneDirectoryTopologies() {
     const ids = new Set(this.graph.listNodes().map(({ id }) => id));
     for (const collection of [this.directorySnapshots, this.directoryRuns]) {
-      for (const id of collection.keys()) if (!ids.has(id)) collection.delete(id);
+      for (const id of collection.keys()) {
+        if (ids.has(id)) continue;
+        if (collection === this.directoryRuns) collection.get(id).resolve?.();
+        collection.delete(id);
+      }
     }
     for (const [id, scope] of this.directoryScopes) {
       if (!ids.has(scope.rootId)) this.directoryScopes.delete(id);
@@ -1142,9 +1473,9 @@ export class CalculateService {
         if (scope.rootId === current.id) scope.rootId = node.id;
       }
       this.#pruneDirectoryTopologies();
-      if (wasRunning) this.startDirectoryDiscovery(node.id);
+      if (wasRunning) this.#requestDirectoryDiscovery(node.id);
     }
-    if (this.automaticInventory && !current.enabled && node.enabled) this.startDirectoryDiscovery(node.id);
+    if (this.automaticInventory && !current.enabled && node.enabled) this.#requestDirectoryDiscovery(node.id);
     return node;
   }
 
@@ -1410,7 +1741,7 @@ export class CalculateService {
     if (this.automaticInventory) {
       for (const node of this.graph.listNodes()) {
         if (node.type === 'baidu' && this.repository.getNodeConfig(node.id)?.connectionId === pending.id) {
-          this.startDirectoryDiscovery(node.id);
+          this.#requestDirectoryDiscovery(node.id);
         }
       }
     }
@@ -1523,7 +1854,7 @@ export class CalculateService {
         this.setNodeConfig(existing.id, persistedConfig);
         await this.loadNodeDatabase(existing.id);
       }
-      this.startDirectoryDiscovery(existing.id, status, firstDirectoryPage);
+      this.#requestDirectoryDiscovery(existing.id, status, firstDirectoryPage);
       return { node: existing, status, reused: true };
     }
 
@@ -1535,7 +1866,7 @@ export class CalculateService {
       this.mutateGraph((graph) => graph.removeNode(node.id, { cascade: true }));
       throw error;
     }
-    this.startDirectoryDiscovery(node.id, status, firstDirectoryPage);
+    this.#requestDirectoryDiscovery(node.id, status, firstDirectoryPage);
     return { node, status };
   }
 
@@ -1554,6 +1885,7 @@ export class CalculateService {
     this.#assertIndexIdle(nodeId);
     this.nodeIndexes.get(nodeId)?.repository.close();
     this.nodeIndexes.delete(nodeId);
+    this.directoryRuns.get(nodeId)?.resolve?.();
     this.directoryRuns.delete(nodeId);
     this.directorySnapshots.delete(nodeId);
     for (const [id, scope] of this.directoryScopes) {
@@ -1697,7 +2029,7 @@ export class CalculateService {
         this.#applyBrowsedDirectory(rootId, directory, rows);
         return this.getNodeDatabase(targetId);
       });
-      if (this.automaticInventory && node.type === 'folder'
+      if (this.automaticInventory && !this.automaticScheduling && node.type === 'folder'
         && inventory.indexStats?.fingerprintedFiles < inventory.indexStats?.files) {
         void this.#completeBrowsedFingerprints(targetId, inventory.scanId, directEntries(entries));
       }
@@ -1708,7 +2040,8 @@ export class CalculateService {
   }
 
   #contentEntries(node, rows, cached = false) {
-    return rows.filter((entry) => entry.name !== NODE_INDEX_DIRECTORY).map((entry) => {
+    return rows.filter((entry) => entry.name !== NODE_INDEX_DIRECTORY
+      && (node.type !== 'folder' || !isMacVolumeMetadataPath(entry.path))).map((entry) => {
       const type = entry.kind === 'file' ? entry.mediaType || mediaType(entry.path) : null;
       const { id, name, path, kind, size, modifiedAt, md5 } = entry;
       return { id, name, path, kind, size, modifiedAt, md5, mediaType: type,
@@ -1720,6 +2053,9 @@ export class CalculateService {
     const scope = this.directoryScopes.get(nodeId);
     const rootId = scope?.rootId ?? nodeId;
     const relative = type === 'baidu' ? posix.relative(root, path) : path;
+    if (type === 'folder' && isMacVolumeMetadataPath(relative)) {
+      throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, 'macOS 系统目录不纳入节点文件清单');
+    }
     if (relative === '..' || relative.startsWith('../') || posix.isAbsolute(relative)
       || relative.split('/').includes(NODE_INDEX_DIRECTORY) || (type === 'photos' && relative)) {
       throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '目录不在节点范围内');
@@ -1865,7 +2201,7 @@ export class CalculateService {
       if (!isCurrent()) return;
       this.#applyBrowsedDirectory(rootId, directory, rows);
       update({ progress: { done: rows.length, total: rows.length, unit: '项' } }, true);
-      if (this.automaticInventory && node.type === 'folder') {
+      if (this.automaticInventory && !this.automaticScheduling && node.type === 'folder') {
         const stats = this.#indexedFileStats(targetId);
         if (stats?.fingerprintedFiles < stats?.files) scanId = this.#indexRepository(targetId).getNodeDatabase(targetId).scanId;
       }
@@ -1913,7 +2249,7 @@ export class CalculateService {
       await this.#writeWhenIndexIdle(nodeId, async () => {
         if (this.directoryDiscoveriesStopped || !this.repository.db.isOpen
           || this.#indexRepository(nodeId).getNodeDatabase(nodeId).scanId !== scanId) return;
-        await this.#withBackgroundTask('inventory', nodeId, '补齐 MD5', async (update) => {
+        await this.#withBackgroundTask('fingerprint', nodeId, '补齐 MD5', async (update) => {
           const total = listed.filter(({ kind }) => kind === 'file').length;
           await this.#scanNode(nodeId, false, {
             listed, isCurrent: () => !this.directoryDiscoveriesStopped, verifyFingerprints: true,
@@ -1921,6 +2257,82 @@ export class CalculateService {
         });
       });
     } catch { /* The background task records the error; the saved listing is still available. */ }
+  }
+
+  async #fillMissingFingerprints(nodeId) {
+    const node = this.createIoNode(nodeId);
+    const phase = node.type === 'baidu' ? '读取网盘文件 MD5' : '计算文件 MD5';
+    return this.#writeNodeIndex(nodeId, () => this.#withBackgroundTask('fingerprint', nodeId, phase, async (update) => {
+      const index = await this.#ensureNodeIndex(nodeId);
+      const status = await this.#probeNodeStatus(nodeId);
+      if (status.state !== 'ready') throw new Error(status.error || `节点尚未就绪：${status.state}`);
+      const root = node.type === 'baidu' ? status.root : '';
+      const files = index.listFiles({ nodeId, kind: 'file' }).filter((file) => (
+        !file.md5?.trim() && this.#isListedChild(file, root, node.type)
+      ));
+      let done = 0;
+      let failed = 0;
+      let firstError;
+      const report = (current) => update({ current, progress: { done, total: files.length, unit: '文件' } });
+      report(null);
+      const temporaryRoot = node.type === 'photos' && files.length
+        ? await mkdtemp(join(tmpdir(), 'cubby-photos-md5-')) : null;
+      const cloudEntries = new Map();
+      if (node.type === 'baidu' && files.length) {
+        for await (const entry of this.#scanDirectory(node, root)) {
+          if (this.directoryDiscoveriesStopped) throw new Error('服务正在关闭，MD5 尚未完成');
+          if (this.#isListedChild(entry, root, node.type)) cloudEntries.set(entry.path, entry);
+        }
+      }
+      try {
+        for (const file of files) {
+          if (this.directoryDiscoveriesStopped) throw new Error('服务正在关闭，MD5 尚未完成');
+          report(file.name);
+          try {
+            let md5, contentHash;
+            if (node.type === 'photos') {
+              const path = await node.prepareOriginal(file, join(temporaryRoot, file.id), false);
+              try {
+                const hash = createHash('md5');
+                for await (const chunk of createReadStream(path)) hash.update(chunk);
+                md5 = hash.digest('hex');
+              } finally {
+                await rm(path, { force: true });
+              }
+            } else if (node.type === 'baidu') {
+              const entry = cloudEntries.get(file.path);
+              if (!entry || entry.kind !== 'file' || entry.size !== file.size || entry.modifiedAt !== file.modifiedAt
+                || String(entry.raw?.fs_id) !== String(file.metadata.fs_id)) {
+                throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '目录内容已变化，请刷新清单后重试 MD5');
+              }
+              md5 = entry.md5 || entry.raw?.content_md5;
+              if (!md5 && entry.raw?.fs_id) ({ md5 } = await node.fingerprint(file.path, { entry }));
+            } else {
+              await this.#assertFingerprintSource(node, file);
+              ({ md5, contentHash } = await node.fingerprint(file.path));
+              await this.#assertFingerprintSource(node, file);
+            }
+            if (!md5?.trim()) throw new Error('未获取到文件 MD5');
+            this.#markIndexPending(nodeId);
+            index.saveFileFingerprint(nodeId, file.id, md5, contentHash);
+            done++;
+          } catch (error) {
+            if (error.code === GRAPH_ERROR_CODES.INVALID_NODE || error.code === 'IO_NODE_NOT_FOUND') {
+              this.#requestDirectoryDiscovery(this.directoryScopes.get(nodeId)?.rootId ?? nodeId);
+              throw error;
+            }
+            failed++;
+            firstError ??= `${file.name}：${error.message || '无法获取 MD5'}`;
+          }
+          report(file.name);
+        }
+        return { done, failed, firstError };
+      } finally {
+        if (temporaryRoot) await rm(temporaryRoot, { recursive: true, force: true });
+      }
+    }, ({ done, failed, firstError }) => failed ? {
+      state: done ? 'partial' : 'failed', error: `${failed} 个文件失败，${firstError}`,
+    } : {}));
   }
 
   #rememberBaiduThumbnail(nodeId, entry) {
@@ -2015,7 +2427,7 @@ export class CalculateService {
     if (definition.type === 'folder') {
       this.setNodeConfig(nodeId, input);
       const status = await this.createIoNode(nodeId).status();
-      if (this.automaticInventory && status.state === 'ready') this.startDirectoryDiscovery(nodeId, status);
+      if (this.automaticInventory && status.state === 'ready') this.#requestDirectoryDiscovery(nodeId, status);
       return status;
     }
     if (definition.type === 'photos') throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '系统图库由 macOS 管理');
@@ -2066,6 +2478,7 @@ export class CalculateService {
   #isListedChild(child, scanRoot, type) {
     if (type === 'photos') return !scanRoot && child.kind === 'file' && /^[A-Za-z0-9_-]{1,512}$/.test(child.path);
     return Boolean(child.name && !['.', '..', NODE_INDEX_DIRECTORY].includes(child.name)
+      && (type !== 'folder' || !isMacVolumeMetadataPath(child.path))
       && !child.name.includes('/') && child.path === posix.join(scanRoot, child.name));
   }
 
@@ -2104,6 +2517,13 @@ export class CalculateService {
         mediaType: child.kind === 'file' ? child.mediaType || mediaType(child.path) : null,
         metadata: child.raw || {},
       };
+      if (node.type === 'folder' && normalized.kind === 'file' && isAppleDoublePath(child.path)) {
+        const old = previous.get(child.path);
+        const saved = old?.size === normalized.size && old.modifiedAt === normalized.modifiedAt
+          ? old.metadata.appleDouble : undefined;
+        const appleDouble = saved ?? await readAppleDouble(status.root || this.getNodeConfig(nodeId).root, normalized);
+        if (appleDouble !== null) normalized.metadata = { ...normalized.metadata, appleDouble };
+      }
       if (child.kind === 'file' && node.type !== 'baidu' && node.supports('fingerprint')) {
         const old = previous.get(child.path);
         if (discovery && old?.md5 && old.contentHash && normalized.modifiedAt
@@ -2120,6 +2540,14 @@ export class CalculateService {
           normalized.contentHash = fingerprint.contentHash || null;
         }
       }
+      if (child.kind === 'file' && listingOnly && !normalized.md5) {
+        const old = previous.get(child.path);
+        if (old?.md5 && old.size === normalized.size && old.modifiedAt === normalized.modifiedAt
+          && (node.type !== 'baidu' || String(old.metadata.fs_id) === String(normalized.metadata.fs_id))) {
+          normalized.md5 = old.md5;
+          normalized.contentHash = old.contentHash;
+        }
+      }
       entries.push(normalized);
       if (onProgress && child.kind === 'file') onProgress(++scanned);
     }
@@ -2130,8 +2558,8 @@ export class CalculateService {
         const old = previous.get(file.path);
         if (!old || old.kind !== file.kind || old.name !== file.name) return false;
         // Writing a child's .cubby directory can change its parent's directory entry metadata.
-        return file.kind === 'directory' || ['size', 'modifiedAt', 'md5', 'contentHash', 'mediaType']
-          .every((key) => old[key] === file[key]);
+        return file.kind === 'directory' || (['size', 'modifiedAt', 'md5', 'contentHash', 'mediaType']
+          .every((key) => old[key] === file[key]) && old.metadata.appleDouble === file.metadata.appleDouble);
       })) {
       if (persist) {
         await this.#publishWorkingIndex(nodeId);
@@ -2161,6 +2589,7 @@ export class CalculateService {
     if (current.kind !== 'file' || current.size !== entry.size || current.modifiedAt !== entry.modifiedAt) {
       throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '目录内容已变化，请刷新清单后重试 MD5');
     }
+    return current;
   }
 
   #copyLegacyDirectory(source, sourceId, targetId, target, directory) {
@@ -2187,7 +2616,8 @@ export class CalculateService {
     }));
     if (!nested.size) return;
     const rootId = this.directoryScopes.get(nodeId)?.rootId || nodeId;
-    if (!inDiscovery) await (this.waitForDirectoryDiscovery(rootId) || this.startDirectoryDiscovery(rootId));
+    // With automatic scheduling, this writer must release its lock before a queued directory can run.
+    if (!inDiscovery && !this.automaticScheduling) await (this.waitForDirectoryDiscovery(rootId) || this.startDirectoryDiscovery(rootId));
     const backups = join(this.nodeIndexCacheRoot, 'legacy-backups');
     await mkdir(backups, { recursive: true, mode: 0o700 });
     index.checkpoint();
@@ -2290,6 +2720,16 @@ export class CalculateService {
       }
       return [id, segments.slice(0, length).reverse().join(' / ')];
     }));
+  }
+
+  #catalogSubtree(sources, nodeId) {
+    if (!nodeId) return sources;
+    const selected = sources.find(({ id }) => id === nodeId);
+    if (!selected) return [];
+    // Directory databases are independent; use a path boundary within the same storage namespace.
+    const prefix = selected.location && `${selected.location.replace(/\/+$/, '')}/`;
+    return sources.filter(({ id, namespace, location }) => id === nodeId
+      || (prefix && namespace === selected.namespace && location?.startsWith(prefix)));
   }
 
   #mediaTagEdits() {
@@ -2405,8 +2845,7 @@ export class CalculateService {
     const files = [];
     let total = 0;
     let skip = offset;
-    for (const source of sources) {
-      if (nodeId && source.id !== nodeId) continue;
+    for (const source of this.#catalogSubtree(sources, nodeId)) {
       const page = source.repository.catalogFiles({
         nodeId: source.id, mediaType, rawTags, limit: limit - files.length, offset: skip, excludedIds: source.excludedIds,
       });
@@ -2417,45 +2856,126 @@ export class CalculateService {
     return { files: this.#withCatalogAnalysis(files, sources), total, nodes: sources.map(({ id, name, status }) => ({ id, name, status })) };
   }
 
-  async browseCleanup({ category, nodeId, minBytes, limit, offset, refresh }) {
-    const sources = await this.#catalogSources(refresh);
-    const candidates = [];
-    const files = [];
-    let total = 0;
-    try {
-      for (const source of sources) {
-        if (nodeId && source.id !== nodeId) continue;
-        const result = source.repository.cleanupCandidates({
-          nodeId: source.id, category, minBytes, local: source.namespace === 'folder', excludedIds: source.excludedIds,
-        });
-        total += result.total;
-        if (result.total) candidates.push({ rows: result.rows, file: null });
-      }
-      if (offset < total) {
-        // Merge the ordered snapshots without loading every matching file into memory.
-        for (const candidate of candidates) candidate.file = candidate.rows.next().value;
-        for (let index = 0; index < total && files.length < limit; index += 1) {
-          let next = null;
-          for (const candidate of candidates) {
-            const file = candidate.file;
-            if (file && (!next || file.size > next.file.size || (file.size === next.file.size && file.id < next.file.id))) next = candidate;
-          }
-          if (!next) break;
-          if (index >= offset) files.push(next.file);
-          next.file = next.rows.next().value;
-        }
-      }
-    } finally {
-      for (const candidate of candidates) candidate.rows.return();
-    }
-    const types = new Map(sources.map(({ id, type }) => [id, type]));
+  async cachedCleanup(options) {
+    const cached = this.repository.cleanupCachePage(cleanupScope(options), options.offset, options.limit);
+    if (!cached) return {
+      checkedAt: null, offset: 0, total: 0, files: [],
+      nodes: (await this.duplicateNodes()).map((node) => ({ ...node, status: 'indexed' })),
+    };
+    const types = new Map(cached.nodes.map(({ id, type }) => [id, type]));
     return {
-      files: this.#withCatalogAnalysis(files, sources).map(({ indexedAt, ...file }) => ({
+      ...cached,
+      files: this.#withCatalogAnalysis(cached.files, cached.nodes).map(({ indexedAt, ...file }) => ({
         ...file, deleteVersion: cleanupVersion({ ...file, indexedAt }),
         deleteUnavailable: singleDeleteAvailability(types.get(file.nodeId)),
       })),
-      total, nodes: sources.map(({ id, name, nodePath, status }) => ({ id, name, nodePath, status })),
     };
+  }
+
+  async refreshCleanup(options) {
+    const scope = cleanupScope(options);
+    let pending = this.cleanupRefreshes.get(scope);
+    if (!pending) {
+      pending = this.#buildCleanupCache(scope, options).finally(() => this.cleanupRefreshes.delete(scope));
+      this.cleanupRefreshes.set(scope, pending);
+    }
+    await pending;
+    return this.cachedCleanup(options);
+  }
+
+  async #buildCleanupCache(scope, { category, nodeId, minBytes }) {
+    const snapshot = randomUUID();
+    const deletionRevision = this.cleanupDeletionRevision;
+    let total = 0;
+    try {
+      const allSources = await this.#catalogSources(true);
+      const sources = nodeId ? allSources.filter(({ id }) => id === nodeId) : allSources;
+      const { ids: sidecars } = await this.#indexedAppleDoubleIds(sources.filter(({ type }) => type === 'folder')
+        .map(({ id, location, repository }) => ({ id, root: location, repository })));
+      for (const source of sources) {
+        const excludedIds = [...source.excludedIds, ...(sidecars.get(source.id) ?? [])];
+        let after = '';
+        while (true) {
+          if (this.#indexRepository(source.id) !== source.repository) throw duplicateConflict('节点清单已变化，请重新检查');
+          const rows = source.repository.cleanupCandidateBatch({
+            nodeId: source.id, category, minBytes, local: source.type === 'folder', excludedIds, after, limit: 512,
+          });
+          if (rows.length) {
+            this.repository.stageCleanupCacheFiles(snapshot, rows);
+            total += rows.length;
+          }
+          if (rows.length < 512) break;
+          after = rows.at(-1).id;
+          await yieldToServer();
+        }
+        await yieldToServer();
+      }
+      if (this.cleanupDeletionRevision !== deletionRevision) throw duplicateConflict('检查期间有文件被删除，请重新检查');
+      const nodes = allSources.map(({ id, name, nodePath, status, type }) => ({ id, name, nodePath, status, type }));
+      this.repository.publishCleanupCache(scope, snapshot, new Date().toISOString(), nodes, total);
+    } catch (error) {
+      this.repository.discardCleanupCacheFiles(snapshot);
+      throw error;
+    }
+  }
+
+  async #classifyAppleDouble(root, file) {
+    this.appleDoubleChecks ??= new Map();
+    const key = JSON.stringify([root, file.path, file.size, file.modifiedAt]);
+    if (this.appleDoubleChecks.has(key)) return this.appleDoubleChecks.get(key);
+    const status = await readAppleDouble(root, file);
+    if (status !== null) {
+      if (this.appleDoubleChecks.size >= 50_000) this.appleDoubleChecks.clear();
+      this.appleDoubleChecks.set(key, status);
+    }
+    return status;
+  }
+
+  async #indexedAppleDoubleIds(sources) {
+    const ids = new Map();
+    let inconclusive = false;
+    for (const { id, root, repository } of sources) {
+      const excluded = new Set();
+      const files = repository.indexedSidecars(id);
+      for (let offset = 0; offset < files.length; offset += 32) {
+        await Promise.all(files.slice(offset, offset + 32).map(async (file) => {
+          const status = file.appleDouble === null ? await this.#classifyAppleDouble(root, file) : file.appleDouble === 1;
+          if (status === true) excluded.add(file.id);
+          if (status === null) inconclusive = true;
+        }));
+      }
+      if (excluded.size) ids.set(id, excluded);
+    }
+    return { ids, inconclusive };
+  }
+
+  // Old snapshots already have paths and versions. Check only their potential sidecars.
+  async filterCachedAppleDouble(snapshotId, nodeId = null) {
+    const snapshot = this.repository.getDuplicateCache(snapshotId, nodeId);
+    if (!snapshot || snapshot.appleDoubleFiltered || this.duplicateCleanupRunning) return;
+    this.appleDoubleSnapshots ??= new Map();
+    if ((this.appleDoubleSnapshots.get(snapshot.id) ?? 0) > Date.now()) return;
+    const roots = new Map(snapshot.nodes);
+    const files = this.repository.duplicateCacheSidecars(snapshot.nodeId);
+    const exclude = new Set();
+    let inconclusive = false;
+    for (let offset = 0; offset < files.length; offset += 32) {
+      await Promise.all(files.slice(offset, offset + 32).map(async (file) => {
+        const root = roots.get(file.nodeId)?.root;
+        if (!root) return;
+        const indexed = this.#indexRepository(file.nodeId).getFile(file.id);
+        const saved = indexed && cleanupVersion(file) === cleanupVersion(indexed) ? indexed.metadata.appleDouble : undefined;
+        const status = saved ?? await this.#classifyAppleDouble(root, file);
+        if (status === true) exclude.add(file.id);
+        if (status === null) inconclusive = true;
+      }));
+    }
+    if (this.duplicateCleanupRunning || !this.repository.getDuplicateCache(snapshot.id)) return;
+    if (exclude.size) this.repository.updateDuplicateCachesAfterDeletion(exclude, randomUUID);
+    const current = this.repository.getDuplicateCache(null, snapshot.nodeId);
+    if (this.appleDoubleSnapshots.size >= 1024) this.appleDoubleSnapshots.clear();
+    if (inconclusive) this.appleDoubleSnapshots.set(current.id, Date.now() + 30_000);
+    else this.repository.markDuplicateCacheSidecarsFiltered(current);
   }
 
   async deleteCleanupFile({ nodeId, fileId: id, version, snapshotId, groupId }) {
@@ -2498,6 +3018,9 @@ export class CalculateService {
       const withLocks = async (index, operation) => index === aliases.length ? operation()
         : this.#writeNodeIndex(aliases[index].nodeId, () => withLocks(index + 1, operation));
       return await withLocks(0, async () => {
+        if (file.metadata.appleDouble || await readAppleDouble(root, file)) {
+          throw duplicateConflict('这是 macOS 元数据文件，不能在存储清理中删除');
+        }
         const algorithm = file.contentHash ? 'sha256' : file.md5 ? 'md5' : null;
         const checked = await verifyLocalFile(root, file.path, file.size, identity, { modifiedAt: file.modifiedAt, algorithm });
         if ((algorithm && checked[algorithm] !== (file.contentHash || file.md5))
@@ -2506,6 +3029,7 @@ export class CalculateService {
           throw duplicateConflict('文件或节点配置已改变，请重新检查');
         }
         await unlinkLocalFile(checked);
+        this.cleanupDeletionRevision += 1;
         let warning = null;
         for (const alias of aliases) {
           try { alias.repository.deleteIndexedFile(alias.nodeId, alias.id); }
@@ -2519,20 +3043,23 @@ export class CalculateService {
           console.error(error);
           warning = '文件已删除，但部分清单或检查结果未更新。';
         }
+        try { this.repository.removeDeletedCleanupCacheFiles(new Set(aliases.map(({ id }) => id))); }
+        catch (error) {
+          console.error(error);
+          warning = '文件已删除，但部分清单或检查结果未更新。';
+        }
         return { warning };
       });
     } catch (error) {
       if (error.code === 'DUPLICATE_CLEANUP_CONFLICT') throw error;
-      throw duplicateConflict(error.code === 'ENOENT' ? '文件或目录已不存在'
-        : ['EACCES', 'EPERM', 'EROFS'].includes(error.code) ? '没有权限读取或删除文件'
-          : error.code ? '无法读取或删除文件，请检查节点状态后再试' : error.message);
+      throw duplicateConflict(localCleanupError(error));
     } finally {
       this.duplicateCleanupRunning = false;
     }
   }
 
   async searchCatalog({ query, nodeId, mediaType, match = null, limit = 60 }) {
-    const sources = (await this.#catalogSources(false)).filter(({ id }) => !nodeId || nodeId === id);
+    const sources = this.#catalogSubtree(await this.#catalogSources(false), nodeId);
     const byModel = new Map();
     if (mediaType !== 'other') for (const source of sources) {
       for (const modelId of source.repository.catalogModels({ nodeId: source.id, mediaType, excludedIds: source.excludedIds })) {
@@ -2745,7 +3272,7 @@ export class CalculateService {
       .sort((a, b) => a.nodePath.localeCompare(b.nodePath, 'zh-CN'));
   }
 
-  *#checkDuplicates(selectedNodeId = null, reportProgress = false) {
+  *#checkDuplicates(selectedNodeId = null, reportProgress = false, excludedByNode = new Map()) {
     const buckets = new Map();
     let checkedCount = 0;
     let total = 0;
@@ -2767,36 +3294,37 @@ export class CalculateService {
         const owner = scope.get(parent);
         return !owner || owner === nodeId;
       };
-      sources.push({ nodeId, ownsFile, sharedScope: scope?.size > 1, count: 0 });
+      const excluded = excludedByNode.get(nodeId);
+      sources.push({ nodeId, ownsFile, excluded, sharedScope: scope?.size > 1, count: 0 });
       if (reportProgress && sources.length % 64 === 0) yield null;
     }
     if (reportProgress) {
       for (const source of sources) {
-        const { nodeId, ownsFile, sharedScope } = source;
+        const { nodeId, ownsFile, sharedScope, excluded } = source;
         const repository = this.#indexRepository(nodeId);
         if (sharedScope) {
           let after = '';
           let batch;
           do {
             batch = repository.duplicateFileBatch(nodeId, after, 512, true);
-            source.count += batch.filter(ownsFile).length;
+          source.count += batch.filter((file) => !excluded?.has(file.id) && ownsFile(file)).length;
             after = batch.at(-1)?.path ?? after;
             if (batch.length === 512) yield null;
           } while (batch.length === 512);
-        } else source.count = repository.duplicateFileCount(nodeId);
+        } else source.count = repository.duplicateFileCount(nodeId, excluded);
         total += source.count;
         yield null;
       }
       yield progress('比对文件指纹');
     }
-    for (const { nodeId, ownsFile, count } of sources) {
+    for (const { nodeId, ownsFile, count, excluded } of sources) {
       const before = checkedCount;
       let after = '';
       let batch;
       do {
         batch = this.#indexRepository(nodeId).duplicateFileBatch(nodeId, after, 512);
         for (const file of batch) {
-          if (!ownsFile(file)) continue;
+          if (excluded?.has(file.id) || file.appleDouble || !ownsFile(file)) continue;
           const algorithm = file.contentHash ? 'sha256' : file.md5 ? 'md5' : null;
           const digest = file.contentHash || file.md5;
           if (!algorithm || !digest) continue;
@@ -2857,7 +3385,9 @@ export class CalculateService {
         const { type, enabled } = this.getNode(id);
         return [id, { type, enabled, root: this.getNodeConfig(id).root }];
       }));
-      const scan = this.#checkDuplicates(nodeId, true);
+      const { ids: excluded, inconclusive } = await this.#indexedAppleDoubleIds([...nodes].flatMap(([id, node]) =>
+        node.type === 'folder' ? [{ id, root: node.root, repository: this.#indexRepository(id) }] : []));
+      const scan = this.#checkDuplicates(nodeId, true, excluded);
       let step = scan.next();
       while (!step.done) {
         if (step.value) update(step.value);
@@ -2899,7 +3429,7 @@ export class CalculateService {
       });
       this.repository.saveDuplicateCache({
         id: randomUUID(), nodeId, checkedAt: new Date().toISOString(), checkedCount: result.checkedCount,
-        nodes: bindings, totalGroups: byId.size, totalFiles, reclaimable,
+        nodes: bindings, totalGroups: byId.size, totalFiles, reclaimable, appleDoubleFiltered: !inconclusive,
       }, [...byId.values()]);
       return result;
     }).finally(() => {
@@ -2989,17 +3519,18 @@ export class CalculateService {
       }
       const saved = bindings.get(file.nodeId)?.identity;
       const identity = saved && { ...saved, dev: BigInt(saved.dev), ino: BigInt(saved.ino) };
-      const checked = await verifyDuplicateFile(rootFor(file), file.path, group.size, identity);
+      const root = rootFor(file);
+      if (current.metadata.appleDouble || await readAppleDouble(root, current)) {
+        throw new Error('这是 macOS 元数据文件，不能在存储清理中删除');
+      }
+      const checked = await verifyDuplicateFile(root, file.path, group.size, identity);
       if (checked[group.algorithm] !== group.digest) throw new Error('文件内容已改变，请重新检查');
       return { ...checked, repository };
     };
     const describe = (file, error) => {
       let nodeName = null;
       try { nodeName = this.getNode(file.nodeId).name; } catch { /* Node no longer exists. */ }
-      const message = error.code === 'ENOENT' ? '文件或目录已不存在'
-        : ['EACCES', 'EPERM', 'EROFS'].includes(error.code) ? '没有权限读取或删除文件'
-          : error.code ? '系统无法读取或删除文件' : error.message;
-      return { nodeName, path: file.path, message };
+      return { nodeName, path: file.path, message: localCleanupError(error) };
     };
     this.duplicateCleanupRunning = true;
     try {
@@ -3021,6 +3552,7 @@ export class CalculateService {
             rootFor(base);
             rootFor(file);
             await unlinkDuplicateCopy(verifiedBase, copy);
+            this.cleanupDeletionRevision += 1;
             deleted.add(file.id);
             try {
               copy.repository.deleteIndexedFile(file.nodeId, file.id);
@@ -3034,7 +3566,14 @@ export class CalculateService {
             break;
           }
         }
-        if (deleted.size) this.repository.updateDuplicateCachesAfterDeletion(deleted, randomUUID);
+        if (deleted.size) {
+          this.repository.updateDuplicateCachesAfterDeletion(deleted, randomUUID);
+          try { this.repository.removeDeletedCleanupCacheFiles(deleted); }
+          catch (error) {
+            console.error(error);
+            stopped ??= { nodeName: null, path: '', message: '文件已删除，但其他分类的检查结果未更新' };
+          }
+        }
         const updated = this.repository.getDuplicateCache(null, snapshot.nodeId);
         const totalGroups = mediaType ? this.repository.duplicateCacheStats(updated.nodeId, mediaType).totalGroups : updated.totalGroups;
         const lastOffset = Math.max(0, Math.floor((totalGroups - 1) / 12) * 12);
@@ -3155,7 +3694,7 @@ export class CalculateService {
       .slice(0, Math.max(1, Math.min(100, Number(input.limit) || 20)));
   }
 
-  async prepareMediaContent(fileId, { downloadPhotosOriginal = false, range, signal, head = false } = {}) {
+  async prepareMediaContent(fileId, { downloadPhotosOriginal = false, original = false, range, signal, head = false } = {}) {
     const file = this.#findFileRepository(fileId).getFile(fileId);
     if (!file || file.kind !== 'file' || !file.mediaType) {
       const error = new Error('媒体文件不存在');
@@ -3175,15 +3714,21 @@ export class CalculateService {
       }
       const folder = join(this.mediaCacheRoot, 'system-photos', cacheKey);
       await mkdir(folder, { recursive: true, mode: 0o700 });
-      const key = join(folder, 'preview');
+      const originalImage = original && file.mediaType === 'image';
+      const rendition = originalImage ? 'original' : 'preview';
+      const key = join(folder, rendition);
+      const cachedName = originalImage ? /^original\.[a-z0-9]{1,12}$/ : /^preview\.[a-z0-9]{1,12}$/;
       let pending = this.mediaExports.get(key);
       if (!pending) {
         pending = (async () => {
-          const previous = (await readdir(folder)).find((name) => /^preview\.[a-z0-9]{1,12}$/.test(name));
+          const previous = (await readdir(folder)).find((name) => cachedName.test(name));
           if (previous) return join(folder, previous);
           const work = await mkdtemp(join(folder, 'prepare-'));
           try {
-            const source = await node.prepareAnalysis(file, join(work, 'preview'), downloadPhotosOriginal);
+            const destination = join(work, rendition);
+            const source = originalImage
+              ? await node.prepareOriginal(file, destination, downloadPhotosOriginal)
+              : await node.prepareAnalysis(file, destination, downloadPhotosOriginal);
             const result = join(folder, basename(source));
             await rename(source, result);
             return result;
@@ -3194,14 +3739,17 @@ export class CalculateService {
         this.mediaExports.set(key, pending);
       }
       const path = await pending;
-      return { path, name: file.name, type: file.mediaType, extension: extname(path), privatePreview: true };
+      return {
+        path, name: file.name, type: file.mediaType, extension: extname(path), privatePreview: true,
+        quality: file.mediaType === 'image' && !originalImage ? 'reduced' : 'original',
+      };
     }
     if (downloadPhotosOriginal) throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '仅系统图库支持此操作');
     const extension = extname(file.path).toLowerCase();
     if (definition.type === 'baidu') {
       if (!definition.enabled) throw Object.assign(new Error('百度网盘节点已停用'), { code: 'BAIDU_PREVIEW_UNAVAILABLE' });
       const node = this.createIoNode(file.nodeId);
-      const media = { name: file.name, type: file.mediaType, extension };
+      const media = { name: file.name, type: file.mediaType, extension, quality: 'original' };
       if (head && file.mediaType === 'video') return { ...media, remoteSize: file.size };
       const sizes = ['url3', 'url2', 'url1', 'icon'];
       const timeout = new AbortController();
@@ -3209,10 +3757,10 @@ export class CalculateService {
       timer.unref();
       const previewSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
       try {
-        if (file.mediaType === 'image') {
+        if (file.mediaType === 'image' && !original) {
           const initialUrl = baiduThumbnail({ raw: file.metadata }, sizes);
           const initial = await this.#fetchThumbnail(initialUrl, previewSignal);
-          if (initial) return { ...media, previewImage: initial };
+          if (initial) return { ...media, previewImage: initial, quality: 'reduced' };
           // A saved thumbnail URL can expire. Refresh only this image's metadata.
           const fresh = await node.stat(file.path, { signal: AbortSignal.any([previewSignal, AbortSignal.timeout(7000)]) }).catch(() => null);
           if (fresh?.kind === 'file' && (file.metadata.fs_id == null || fresh.id === String(file.metadata.fs_id))) {
@@ -3220,7 +3768,7 @@ export class CalculateService {
               const url = baiduThumbnail(fresh, [size]);
               if (!url || url === initialUrl) continue;
               const preview = await this.#fetchThumbnail(url, previewSignal);
-              if (preview) return { ...media, previewImage: preview };
+              if (preview) return { ...media, previewImage: preview, quality: 'reduced' };
             }
           }
         }
@@ -3259,6 +3807,7 @@ export class CalculateService {
       name: file.name,
       type: file.mediaType,
       extension,
+      quality: 'original',
     };
   }
 
@@ -3308,7 +3857,7 @@ export class CalculateService {
     return state;
   }
 
-  async startMediaAnalysis(nodeId, { mediaType, retry = false, downloadPhotosOriginal = false } = {}) {
+  async startMediaAnalysis(nodeId, { mediaType, retry = false, downloadPhotosOriginal = false, automatic = false } = {}) {
     if (mediaType !== 'image' && mediaType !== 'video') {
       throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '请选择分析图片或分析视频');
     }
@@ -3375,7 +3924,7 @@ export class CalculateService {
       ready(JSON.parse(JSON.stringify(state)));
       try {
         await this.#processMediaFiles(nodeId, files, state, save, downloadPhotosOriginal === true);
-        if (state.succeeded) {
+        if (state.succeeded && (!automatic || type !== 'baidu')) {
           await this.#publishWorkingIndex(nodeId, () => {
             if (state.phase === 'publishing') return;
             state.phase = 'publishing';

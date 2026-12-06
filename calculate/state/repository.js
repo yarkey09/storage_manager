@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GRAPH_ERROR_CODES, graphError } from '../core/errors.js';
 import { DEFAULT_NODE_TYPES } from '../graph/node-graph.js';
+import { MACOS_VOLUME_METADATA_NAMES } from '../../node/folder/index.js';
 
 function json(value, fallback = {}) {
   if (value == null || value === '') return structuredClone(fallback);
@@ -159,6 +160,22 @@ export class CalculateRepository {
         FOREIGN KEY (scope, group_id) REFERENCES duplicate_cache_groups(scope, group_id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS duplicate_cache_members_group ON duplicate_cache_members(scope, group_id);
+      CREATE TABLE IF NOT EXISTS cleanup_cache (
+        scope TEXT PRIMARY KEY,
+        snapshot_id TEXT NOT NULL UNIQUE,
+        checked_at TEXT NOT NULL,
+        nodes_json TEXT NOT NULL,
+        total INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cleanup_cache_files (
+        snapshot_id TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        file_json TEXT NOT NULL,
+        PRIMARY KEY (snapshot_id, file_id)
+      );
+      CREATE INDEX IF NOT EXISTS cleanup_cache_order ON cleanup_cache_files(snapshot_id, size DESC, file_id);
+      CREATE INDEX IF NOT EXISTS cleanup_cache_by_file ON cleanup_cache_files(file_id, snapshot_id);
       CREATE TABLE IF NOT EXISTS background_tasks (
         id TEXT PRIMARY KEY,
         state TEXT NOT NULL,
@@ -222,6 +239,7 @@ export class CalculateRepository {
       );
       CREATE INDEX IF NOT EXISTS files_hash_idx ON files(content_hash, size);
       CREATE INDEX IF NOT EXISTS files_md5_idx ON files(md5, size);
+      CREATE INDEX IF NOT EXISTS files_node_id_idx ON files(node_id, id);
       CREATE TABLE IF NOT EXISTS node_databases (
         node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
         scan_id TEXT NOT NULL,
@@ -786,11 +804,12 @@ export class CalculateRepository {
     this.db.prepare("DELETE FROM files WHERE node_id = ? AND id = ? AND kind = 'file'").run(nodeId, fileId);
   }
 
-  duplicateFileCount(nodeId) {
+  duplicateFileCount(nodeId, excluded = []) {
     return this.db.prepare(`
       SELECT COUNT(*) AS total FROM files WHERE node_id = ? AND path > '' AND kind = 'file'
         AND (content_hash <> '' OR md5 <> '')
-    `).get(nodeId).total;
+        AND id NOT IN (SELECT value FROM json_each(?))
+    `).get(nodeId, JSON.stringify([...excluded])).total;
   }
 
   saveDuplicateCache(header, groups) {
@@ -844,6 +863,91 @@ export class CalculateRepository {
     return row ? JSON.parse(row.group_json) : null;
   }
 
+  duplicateCacheSidecars(nodeId) {
+    return this.db.prepare(`
+      SELECT member.value AS file
+      FROM duplicate_cache_groups g, json_each(g.group_json, '$.files') member
+      WHERE g.scope = ? AND INSTR(g.group_json, '"name":"._') > 0
+        AND SUBSTR(json_extract(member.value, '$.name'), 1, 2) = '._'
+    `).all(nodeId ?? '').map(({ file }) => JSON.parse(file));
+  }
+
+  markDuplicateCacheSidecarsFiltered(header) {
+    this.db.prepare('UPDATE duplicate_cache SET header_json = ? WHERE snapshot_id = ?')
+      .run(JSON.stringify({ ...header, appleDoubleFiltered: true }), header.id);
+  }
+
+  discardUnpublishedCleanupCaches() {
+    this.db.exec('DELETE FROM cleanup_cache_files WHERE snapshot_id NOT IN (SELECT snapshot_id FROM cleanup_cache)');
+  }
+
+  stageCleanupCacheFiles(snapshotId, files) {
+    const insert = this.db.prepare('INSERT INTO cleanup_cache_files VALUES (?, ?, ?, ?)');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const file of files) insert.run(snapshotId, file.id, file.size, JSON.stringify(file));
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  discardCleanupCacheFiles(snapshotId) {
+    this.db.prepare('DELETE FROM cleanup_cache_files WHERE snapshot_id = ?').run(snapshotId);
+  }
+
+  publishCleanupCache(scope, snapshotId, checkedAt, nodes, total) {
+    const previous = this.db.prepare('SELECT snapshot_id FROM cleanup_cache WHERE scope = ?').get(scope);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT OR REPLACE INTO cleanup_cache VALUES (?, ?, ?, ?, ?)')
+        .run(scope, snapshotId, checkedAt, JSON.stringify(nodes), total);
+      if (previous) this.discardCleanupCacheFiles(previous.snapshot_id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  cleanupCachePage(scope, offset, limit) {
+    const header = this.db.prepare('SELECT * FROM cleanup_cache WHERE scope = ?').get(scope);
+    if (!header) return null;
+    const effectiveOffset = header.total > 0 && offset >= header.total ? Math.floor((header.total - 1) / limit) * limit : offset;
+    const files = this.db.prepare(`
+      SELECT file_json FROM cleanup_cache_files WHERE snapshot_id = ?
+      ORDER BY size DESC, file_id LIMIT ? OFFSET ?
+    `).all(header.snapshot_id, limit, effectiveOffset).map(({ file_json }) => JSON.parse(file_json));
+    return { checkedAt: header.checked_at, total: header.total, offset: header.total ? effectiveOffset : 0,
+      nodes: JSON.parse(header.nodes_json), files };
+  }
+
+  removeDeletedCleanupCacheFiles(deleted) {
+    const ids = JSON.stringify([...deleted]);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const matches = this.db.prepare(`
+        SELECT snapshot_id, COUNT(*) AS removed FROM cleanup_cache_files
+        WHERE file_id IN (SELECT value FROM json_each(?)) GROUP BY snapshot_id
+      `).all(ids);
+      const update = this.db.prepare('UPDATE cleanup_cache SET total = total - ? WHERE snapshot_id = ?');
+      for (const { snapshot_id, removed } of matches) update.run(removed, snapshot_id);
+      this.db.prepare('DELETE FROM cleanup_cache_files WHERE file_id IN (SELECT value FROM json_each(?))').run(ids);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  indexedSidecars(nodeId) {
+    return this.db.prepare(`
+      SELECT id, path, size, modified_at AS modifiedAt, json_extract(metadata_json, '$.appleDouble') AS appleDouble
+      FROM files WHERE node_id = ? AND kind = 'file' AND name GLOB '._?*'
+    `).all(nodeId);
+  }
+
   updateDuplicateCachesAfterDeletion(deleted, newId) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -891,8 +995,9 @@ export class CalculateRepository {
 
   duplicateFileBatch(nodeId, after, limit, pathsOnly = false) {
     return this.db.prepare(`
-      SELECT ${pathsOnly ? 'path' : `id, node_id AS nodeId, path, name, size, modified_at AS modifiedAt,
-        md5, content_hash AS contentHash, media_type AS mediaType, indexed_at AS indexedAt`}
+      SELECT ${pathsOnly ? 'id, path' : `id, node_id AS nodeId, path, name, size, modified_at AS modifiedAt,
+        md5, content_hash AS contentHash, media_type AS mediaType, indexed_at AS indexedAt,
+        CASE WHEN name GLOB '._?*' THEN json_extract(metadata_json, '$.appleDouble') END AS appleDouble`}
       FROM files WHERE node_id = ? AND path > ? AND kind = 'file'
         AND (content_hash <> '' OR md5 <> '')
       ORDER BY path LIMIT ?
@@ -917,8 +1022,8 @@ export class CalculateRepository {
     return { total, files };
   }
 
-  cleanupCandidates({ nodeId, category, minBytes, local, excludedIds }) {
-    const params = [nodeId, JSON.stringify(excludedIds)];
+  cleanupCandidateBatch({ nodeId, category, minBytes, local, excludedIds, after, limit }) {
+    const params = [nodeId, after, JSON.stringify(excludedIds)];
     let match;
     let reason;
     if (category === 'large') {
@@ -944,15 +1049,13 @@ export class CalculateRepository {
       reason = `CASE WHEN ${nameMatch} THEN 'filename' ELSE 'tag' END`;
     }
     const from = `FROM files AS f ${category === 'quality' ? 'JOIN media_items AS m ON m.file_id = f.id AND m.type = f.media_type' : ''}
-      WHERE f.node_id = ? AND f.kind = 'file' AND f.id NOT IN (SELECT value FROM json_each(?)) AND (${match})`;
-    const { total } = this.db.prepare(`SELECT COUNT(*) AS total ${from}`).get(...params);
-    const rows = this.db.prepare(`
+      WHERE f.node_id = ? AND f.id > ? AND f.kind = 'file' AND f.id NOT IN (SELECT value FROM json_each(?)) AND (${match})`;
+    return this.db.prepare(`
       SELECT f.id, f.name, f.path, f.node_id AS nodeId, f.size, f.modified_at AS modifiedAt, f.indexed_at AS indexedAt,
         f.media_type AS mediaType, ${reason} AS reason
         ${category === 'quality' ? ', m.width, m.height' : ''}
-      ${from} ORDER BY f.size DESC, f.id
-    `).iterate(...params);
-    return { total, rows };
+      ${from} ORDER BY f.id LIMIT ?
+    `).all(...params, limit);
   }
 
   searchCatalogText({ nodeId, mediaType, query, location, nodePath, tagOverrides, match, limit, excludedIds }) {
@@ -1048,12 +1151,32 @@ export class CalculateRepository {
     return indexedFileStats(this.db, nodeId, rootPath);
   }
 
+  nextUnanalyzedMediaType(nodeId, rootPath, photos) {
+    return this.db.prepare(`
+      SELECT f.media_type AS type FROM files f
+      WHERE f.node_id = ? AND f.kind = 'file' AND f.media_type IN ('image', 'video')
+        AND (? OR f.path = ? || f.name)
+        AND NOT EXISTS (
+          SELECT 1 FROM media_embeddings e LEFT JOIN embedding_models m ON m.model_id = e.model_id
+          WHERE e.file_id = f.id AND COALESCE(m.algorithm, 'clip') = 'clip'
+        )
+      ORDER BY f.media_type LIMIT 1
+    `).get(nodeId, Number(photos), rootPath ? `${rootPath.replace(/\/+$/, '')}/` : '')?.type ?? null;
+  }
+
+  saveFileFingerprint(nodeId, fileId, md5, contentHash) {
+    this.db.prepare('UPDATE files SET md5 = ?, content_hash = COALESCE(?, content_hash) WHERE node_id = ? AND id = ?')
+      .run(md5, contentHash ?? null, nodeId, fileId);
+  }
+
   listDirectFilePage(nodeId, prefix, start, limit, photos) {
+    const excluded = !photos && !prefix ? MACOS_VOLUME_METADATA_NAMES : [];
     return this.db.prepare(`
       SELECT * FROM files WHERE node_id = ? AND (? OR path = ? || name)
+      ${excluded.length ? `AND LOWER(name) NOT IN (${excluded.map(() => '?').join(',')})` : ''}
       ORDER BY ${photos ? 'modified_at DESC, path' : "(kind = 'directory') DESC, name COLLATE NOCASE, path"}
       LIMIT ? OFFSET ?
-    `).all(nodeId, Number(photos), prefix, limit, start).map(rowToFile);
+    `).all(nodeId, Number(photos), prefix, ...excluded, limit, start).map(rowToFile);
   }
 
   getNodePanelSummary(nodeId, prefix, photos, tagOverrides) {

@@ -24,6 +24,13 @@ const LOCAL_CAPABILITIES = Object.freeze({
   fingerprint: true,
 });
 
+export const MACOS_VOLUME_METADATA_NAMES = Object.freeze(['.spotlight-v100', '.fseventsd', '.trashes', '.temporaryitems']);
+const MACOS_VOLUME_METADATA = new Set(MACOS_VOLUME_METADATA_NAMES);
+
+export function isMacVolumeMetadataPath(path) {
+  return path.split('/').some((name) => MACOS_VOLUME_METADATA.has(name.toLowerCase()));
+}
+
 function validateRelativePath(value = '') {
   const path = String(value ?? '').trim();
   if (path.includes('\0')) {
@@ -79,9 +86,14 @@ export class FolderNode extends IoNode {
 
   async list(path = '', options) {
     this.assertCapability('list');
+    if (isMacVolumeMetadataPath(this.root) || isMacVolumeMetadataPath(String(path))) {
+      throw nodeError(IO_NODE_ERROR_CODES.INVALID_PATH, 'macOS 系统目录不纳入节点文件清单', {
+        nodeId: this.id, operation: 'list',
+      });
+    }
     const absolute = await this.#resolveExisting(path);
     const entries = await readdir(absolute, { withFileTypes: true });
-    const ordered = (options?.exclude ? entries.filter(({ name }) => name !== options.exclude) : entries)
+    const ordered = entries.filter(({ name }) => name !== options?.exclude && !isMacVolumeMetadataPath(name))
       .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory())
         || a.name.localeCompare(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const readPage = async (start, limit) => {

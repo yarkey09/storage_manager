@@ -131,8 +131,13 @@ export class SystemPhotosNode extends IoNode {
     return this.bridge.request('thumbnail', { assetId: assetIdFor(path) });
   }
 
+  prepareOriginal(file, destination, allowNetwork) {
+    return this.bridge.request('export', { assetId: assetIdFor(file.path), allowNetwork, destination });
+  }
+
   prepareAnalysis(file, destination, allowNetwork) {
-    return this.bridge.request(file.mediaType === 'image' ? 'image' : 'export', {
+    if (file.mediaType !== 'image') return this.prepareOriginal(file, destination, allowNetwork);
+    return this.bridge.request('image', {
       assetId: assetIdFor(file.path), allowNetwork, destination,
     });
   }
