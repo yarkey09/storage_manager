@@ -338,6 +338,16 @@ export class CalculateRepository {
         CREATE UNIQUE INDEX IF NOT EXISTS sync_tasks_edge_idx
           ON sync_tasks(edge_id) WHERE edge_id IS NOT NULL;
       `);
+      // Older catalogs recorded the header check but still assigned a type by extension.
+      const confirmedSidecars = `
+        SELECT f.id FROM files f JOIN nodes n ON n.id = f.node_id
+        WHERE n.type = 'folder' AND f.media_type IS NOT NULL AND f.name GLOB '._?*'
+          AND json_type(f.metadata_json, '$.appleDouble') = 'true'
+      `;
+      this.db.exec(`
+        DELETE FROM media_items WHERE file_id IN (${confirmedSidecars});
+        UPDATE files SET media_type = NULL WHERE id IN (${confirmedSidecars});
+      `);
       this.#ensureGraphTasks();
       this.db.exec('COMMIT');
     } catch (error) {
@@ -948,6 +958,28 @@ export class CalculateRepository {
     `).all(nodeId);
   }
 
+  saveMediaSidecarChecks(nodeId, checks) {
+    if (!checks.length) return;
+    const update = this.db.prepare(`
+      UPDATE files SET metadata_json = json_set(metadata_json, '$.appleDouble', json(?)),
+        media_type = CASE WHEN ? THEN NULL ELSE media_type END
+      WHERE node_id = ? AND id = ?
+    `);
+    const removeMedia = this.db.prepare('DELETE FROM media_items WHERE file_id = ?');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [id, appleDouble] of checks) {
+        if (update.run(JSON.stringify(appleDouble), Number(appleDouble), nodeId, id).changes && appleDouble) {
+          removeMedia.run(id);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   updateDuplicateCachesAfterDeletion(deleted, newId) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1152,16 +1184,20 @@ export class CalculateRepository {
   }
 
   nextUnanalyzedMediaType(nodeId, rootPath, photos) {
+    return this.unanalyzedMediaTypes(nodeId, rootPath, photos, 1)[0] ?? null;
+  }
+
+  unanalyzedMediaTypes(nodeId, rootPath, photos, limit = 2) {
     return this.db.prepare(`
-      SELECT f.media_type AS type FROM files f
+      SELECT DISTINCT f.media_type AS type FROM files f
       WHERE f.node_id = ? AND f.kind = 'file' AND f.media_type IN ('image', 'video')
         AND (? OR f.path = ? || f.name)
         AND NOT EXISTS (
           SELECT 1 FROM media_embeddings e LEFT JOIN embedding_models m ON m.model_id = e.model_id
           WHERE e.file_id = f.id AND COALESCE(m.algorithm, 'clip') = 'clip'
         )
-      ORDER BY f.media_type LIMIT 1
-    `).get(nodeId, Number(photos), rootPath ? `${rootPath.replace(/\/+$/, '')}/` : '')?.type ?? null;
+      ORDER BY f.media_type LIMIT ?
+    `).all(nodeId, Number(photos), rootPath ? `${rootPath.replace(/\/+$/, '')}/` : '', limit).map(({ type }) => type);
   }
 
   saveFileFingerprint(nodeId, fileId, md5, contentHash) {

@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="892" viewBox="0 0 1600 892" role="img" aria-labelledby="title desc">
+  <title id="title">Cubby：文件、模型、推理框架和数据库的关系</title>
+  <desc id="desc">文件由 Calculate 授权读取，照片直接解码，视频用 FFmpeg 抽帧。Chinese-CLIP 用 ONNX Runtime，RAM++ 用 PyTorch，YuNet 与 SFace 用 OpenCV DNN。语义向量和内容分类进节点库；人脸向量和人物组写入现有 Calculate 数据库的人物表。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L7 4L1 7Z" fill="#5d6d5e"/>
+    </marker>
+    <style>
+      text{font-family:"PingFang SC","Hiragino Sans GB","Arial",sans-serif;fill:#233129}
+      .title{font-size:43px;font-weight:700;letter-spacing:-.7px}
+      .deck{font-size:21px;fill:#4d5e51}
+      .section{font-size:20px;font-weight:700;fill:#325840}
+      .head{font-size:25px;font-weight:700}
+      .model{font-size:29px;font-weight:700}
+      .body{font-size:19px}
+      .sub{font-size:17px;fill:#536458}
+      .note{font-size:16px;fill:#536458}
+      .mono{font-family:"Menlo","DejaVu Sans Mono",monospace;font-size:19px}
+      .card{fill:#fffefa;stroke:#d6ddd3;stroke-width:1.5}
+      .wire{fill:none;stroke:#5d6d5e;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+      .pill{font-size:15px;font-weight:700}
+    </style>
+  </defs>
+
+  <rect width="1600" height="892" fill="#f4f6ef"/>
+  <path d="M64 31H134" stroke="#4c7957" stroke-width="4"/>
+  <text x="64" y="60" class="section">CUBBY / 媒体处理架构</text>
+  <text x="64" y="116" class="title">文件 → 推理 → 数据库</text>
+  <text x="64" y="154" class="deck">按内容搜索 · 按类别整理 · 按同一个人归组</text>
+  <rect x="1114" y="88" width="174" height="41" rx="20" fill="#e0e9dc"/>
+  <text x="1201" y="114" class="pill" text-anchor="middle">现有｜继续复用</text>
+  <rect x="1303" y="88" width="233" height="41" rx="20" fill="#f8edce"/>
+  <text x="1419" y="114" class="pill" text-anchor="middle">拟新增｜先用样本验证</text>
+  <path d="M64 178H1536" stroke="#c9d4c7" stroke-width="1.5"/>
+
+  <text x="64" y="218" class="section">01　文件和输入</text>
+  <text x="487" y="218" class="section">02　模型 × 推理框架</text>
+  <text x="1063" y="218" class="section">03　结果写入位置</text>
+
+  <rect class="card" x="64" y="245" width="337" height="219" rx="14"/>
+  <text x="86" y="282" class="head">存储节点</text>
+  <text x="86" y="322" class="body">本地目录 / 移动硬盘 / 系统图库</text>
+  <text x="86" y="349" class="sub">读取本机可用的媒体</text>
+  <path d="M86 369H379" stroke="#e0e5dc"/>
+  <text x="86" y="400" class="body">百度网盘</text>
+  <text x="86" y="428" class="sub">图片只取预览；视频按需下载</text>
+  <path class="wire" d="M232 464V500" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="64" y="500" width="337" height="235" rx="14"/>
+  <text x="86" y="539" class="head">本机准备输入</text>
+  <text x="86" y="577" class="body">图片 → 解码为图像</text>
+  <text x="86" y="611" class="body">视频 → FFmpeg 抽帧</text>
+  <path d="M86 637H379" stroke="#e0e5dc"/>
+  <text x="86" y="667" class="sub">同一任务批次可共用视频临时文件</text>
+  <text x="86" y="695" class="sub">人物与内容分析可按不同策略取样</text>
+
+  <path class="wire" d="M401 605H441M441 310V656"/>
+  <circle cx="441" cy="605" r="4" fill="#5d6d5e"/>
+  <path class="wire" d="M441 310H487" marker-end="url(#arrow)"/>
+  <path class="wire" d="M441 479H487" marker-end="url(#arrow)"/>
+  <path class="wire" d="M441 656H487" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="487" y="245" width="480" height="130" rx="14"/>
+  <rect x="505" y="265" width="56" height="27" rx="13" fill="#e0e9dc"/>
+  <text x="533" y="284" class="pill" text-anchor="middle">现有</text>
+  <text x="575" y="287" class="model">Chinese-CLIP</text>
+  <text x="505" y="322" class="body">ONNX Runtime · ONNX 权重</text>
+  <text x="505" y="351" class="sub">全图 / 帧向量 → 支持自然语言语义搜索</text>
+
+  <rect class="card" x="487" y="401" width="480" height="156" rx="14"/>
+  <rect x="505" y="421" width="70" height="27" rx="13" fill="#f8edce"/>
+  <text x="540" y="440" class="pill" text-anchor="middle">拟新增</text>
+  <text x="589" y="443" class="model">RAM++</text>
+  <text x="505" y="478" class="body">PyTorch · 官方 .pth 权重</text>
+  <text x="505" y="508" class="sub">逐图 / 逐帧打标 → 映射类别、汇总视频片段</text>
+  <text x="505" y="531" class="note">官方脚本：CUDA 可用时走 CUDA，其余走 CPU</text>
+
+  <rect class="card" x="487" y="583" width="480" height="152" rx="14"/>
+  <rect x="505" y="603" width="70" height="27" rx="13" fill="#f8edce"/>
+  <text x="540" y="622" class="pill" text-anchor="middle">拟新增</text>
+  <text x="589" y="625" class="model">YuNet + SFace</text>
+  <text x="505" y="660" class="body">OpenCV DNN · 两个 ONNX 模型</text>
+  <text x="505" y="689" class="sub">找脸 → 对齐并提取人脸向量 → 跨文件归组</text>
+  <text x="505" y="712" class="note">用户确认名字；拿不准的匹配留待确认</text>
+
+  <path class="wire" d="M967 350H1063" marker-end="url(#arrow)"/>
+  <path class="wire" d="M967 479H1063" marker-end="url(#arrow)"/>
+  <path class="wire" d="M967 656H1063" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="1063" y="245" width="473" height="312" rx="14"/>
+  <text x="1086" y="283" class="head">节点数据库 · 每目录一份</text>
+  <text x="1086" y="313" class="mono">.cubby/node.sqlite</text>
+  <text x="1086" y="351" class="body">现有：文件清单、MD5、CLIP 向量</text>
+  <text x="1086" y="375" class="sub">旧 CLIP 标签保留，新分类独立保存</text>
+  <text x="1086" y="397" class="note">清单与指纹由扫描写入，不经模型</text>
+  <path d="M1086 409H1514" stroke="#e0e5dc"/>
+  <text x="1086" y="447" class="body">新增：模型标签与最终分类关联</text>
+  <text x="1086" y="477" class="sub">保留分数及视频证据时间点</text>
+  <rect x="1086" y="501" width="374" height="35" rx="17" fill="#e0e9dc"/>
+  <text x="1100" y="524" class="pill">百度节点：本机写缓存 → 按规则回传快照</text>
+
+  <rect class="card" x="1063" y="583" width="473" height="152" rx="14"/>
+  <text x="1086" y="620" class="head">现有本机数据库 · 人物表</text>
+  <text x="1086" y="651" class="mono">calculate/.data/calculate.sqlite</text>
+  <text x="1086" y="683" class="body">人脸向量、人物 ID、文件引用、出现时间</text>
+  <text x="1086" y="712" class="sub">跨节点归组；不进入百度节点快照</text>
+
+  <rect x="64" y="772" width="1472" height="76" rx="14" fill="#e9eee4" stroke="#d6ddd3"/>
+  <text x="87" y="805" class="body" font-weight="700">Calculate 负责串起整条链路</text>
+  <text x="87" y="831" class="note">授权读取、分析任务与重试、结果落盘</text>
+  <path d="M571 788V832M1050 788V832" stroke="#bdcbbc"/>
+  <text x="596" y="805" class="body" font-weight="700">模型权重装在本机模型目录</text>
+  <text x="596" y="831" class="note">模型权重与推理框架不进节点数据库</text>
+  <text x="1074" y="805" class="body" font-weight="700">原始媒体留在原存储位置</text>
+  <text x="1074" y="831" class="note">数据库只存文件引用和分析结果</text>
+</svg>

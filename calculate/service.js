@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { access, copyFile, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { backup } from 'node:sqlite';
 import { setImmediate as yieldToServer } from 'node:timers/promises';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +62,11 @@ const CLOUD_SYNC_MESSAGES = {
   DOWNLOAD_TIMEOUT: '下载网盘副本超时，请稍后重试',
   ENOSPC: '本机磁盘空间不足',
   EACCES: '本机拒绝访问节点数据库或临时文件',
+  EPERM: '系统拒绝写入节点目录',
+  EROFS: '节点目录所在磁盘为只读',
+  LOCAL_INDEX_BUSY: '原目录的数据库正在使用，请稍后重试',
+  LOCAL_INDEX_NOT_WRITABLE: '无法写入原目录的数据库，请检查目录权限',
+  LOCAL_INDEX_TARGET_CHANGED: '原目录已变化，或目标数据库不属于当前节点',
 };
 const BAIDU_AUTH_ERRORS = new Map([
   [20025, '百度未收到必要的授权参数，请重新发起授权'],
@@ -175,6 +181,10 @@ function baiduNodeId(connectionId, rootPath) {
 function indexLocationUnavailable(error) {
   return ['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'EEXIST'].includes(error.code)
     || (error.code === 'ERR_SQLITE_ERROR' && [8, 14].includes(error.errcode & 0xff));
+}
+
+function localIndexTargetChanged() {
+  return Object.assign(new Error(CLOUD_SYNC_MESSAGES.LOCAL_INDEX_TARGET_CHANGED), { code: 'LOCAL_INDEX_TARGET_CHANGED' });
 }
 
 function mediaType(path) {
@@ -328,6 +338,7 @@ export class CalculateService {
     this.automaticStarted = false;
     this.automaticInventoryRequests = new Set();
     this.automaticJobs = new Map();
+    this.automaticCloudInventoryTaskId = null;
     this.automaticRetryAt = new Map();
     this.backgroundTasks = new Map();
     for (const task of repository.listBackgroundTasks(true)) {
@@ -346,6 +357,7 @@ export class CalculateService {
     this.indexWriters = new Map();
     this.browsedInventories = new Map();
     this.mediaAnalysisRuns = new Map();
+    this.pendingMediaRuns = new Map();
     this.directoryRuns = new Map();
     this.directorySnapshots = new Map(repository.listDirectoryTopologies());
     this.directoryScopes = new Map();
@@ -588,7 +600,7 @@ export class CalculateService {
       if (!useCachedBaidu && (!existsSync(file) || !this.repository.getStateMeta(`cloud-index:${file}`))) {
         const restore = () => this.#restoreBaiduIndex(this.createIoNode(nodeId), remotePath, file, definition, root);
         const inventoryRoot = this.directoryScopes.get(nodeId)?.rootId ?? nodeId;
-        // Restoring a saved snapshot inside an automatic scan is part of that scan's slot.
+        // Restoring a saved snapshot inside an automatic scan is part of that scan.
         const restored = this.directoryRuns.get(inventoryRoot)?.activities
           ? await restore() : await this.#withBackgroundTask('restore', nodeId, '检查并下载网盘数据库', restore);
         if (!restored && existingOnly && !existsSync(file)) return null;
@@ -607,8 +619,13 @@ export class CalculateService {
   async #persistNodeIndex(nodeId, setStep) {
     const mounted = this.nodeIndexes.get(nodeId);
     if (!mounted) return;
+    if (!mounted.remotePath) {
+      await this.#writeBackFolderIndex(nodeId, mounted, setStep);
+      this.repository.setStateMeta(`local-index:${mounted.file}`, 'completed');
+      this.repository.setStateMeta(`local-index-error:${mounted.file}`, '');
+      return;
+    }
     mounted.repository.checkpoint();
-    if (!mounted.remotePath) return;
     const key = `cloud-index:${mounted.file}`;
     const temporaryRoot = await mkdtemp(join(tmpdir(), 'cubby-index-upload-'));
     try {
@@ -681,11 +698,92 @@ export class CalculateService {
     }
   }
 
-  #markIndexPending(nodeId) {
+  async #writeBackFolderIndex(nodeId, mounted, setStep) {
+    const root = this.getNodeConfig(nodeId).root;
+    const assertRoot = async () => {
+      const current = await duplicateRootIdentity(root);
+      if (!mounted.rootIdentity || ['canonicalRoot', 'dev', 'ino'].some((key) => current[key] !== mounted.rootIdentity[key])) {
+        throw localIndexTargetChanged();
+      }
+    };
+    setStep('检查原目录');
+    await assertRoot();
+    const directory = join(mounted.rootIdentity.canonicalRoot, NODE_INDEX_DIRECTORY);
+    const file = join(directory, NODE_INDEX_FILENAME);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const originalDirectory = await lstat(directory, { bigint: true });
+    if (!originalDirectory.isDirectory()) throw localIndexTargetChanged();
+    const assertDirectory = async () => {
+      await assertRoot();
+      const current = await lstat(directory, { bigint: true });
+      if (!current.isDirectory() || current.dev !== originalDirectory.dev || current.ino !== originalDirectory.ino) {
+        throw localIndexTargetChanged();
+      }
+    };
+    const entry = async (path) => lstat(path).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    const destination = await entry(file);
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const side = await entry(`${file}${suffix}`);
+      if (side && (!side.isFile() || side.nlink !== 1 || !destination)) throw localIndexTargetChanged();
+    }
+    setStep('写回原目录数据库');
+    if (destination) {
+      if (!destination.isFile() || destination.nlink !== 1
+        || ![nodeId, ...this.repository.getFormerNodeIds(nodeId)].includes(CalculateRepository.readStoredNodeId(file))) {
+        throw localIndexTargetChanged();
+      }
+      await assertDirectory();
+      const current = await entry(file);
+      if (!current?.isFile() || current.dev !== destination.dev || current.ino !== destination.ino) throw localIndexTargetChanged();
+      await backup(mounted.repository.db, file);
+      return;
+    }
+    const staging = await mkdtemp(join(directory, '.index-'));
+    const snapshot = join(staging, NODE_INDEX_FILENAME);
+    try {
+      await backup(mounted.repository.db, snapshot);
+      await chmod(snapshot, 0o600).catch((error) => { if (!['EPERM', 'ENOTSUP', 'EINVAL'].includes(error.code)) throw error; });
+      await assertDirectory();
+      if (await entry(file)) throw localIndexTargetChanged();
+      await rename(snapshot, file);
+    } finally {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  #indexPublishKeys(nodeId) {
     const mounted = this.nodeIndexes.get(nodeId);
-    if (mounted?.remotePath) {
-      this.repository.setStateMeta(`cloud-index:${mounted.file}`, 'pending');
-      this.repository.setStateMeta(`cloud-index-error:${mounted.file}`, '');
+    if (!mounted) return null;
+    const prefix = mounted.remotePath ? 'cloud-index'
+      : this.getNode(nodeId).type === 'folder' && mounted.file === this.#folderIndexCache(this.getNodeConfig(nodeId).root)
+        ? 'local-index' : null;
+    return prefix ? { state: `${prefix}:${mounted.file}`, error: `${prefix}-error:${mounted.file}`, local: !mounted.remotePath } : null;
+  }
+
+  #indexPublishStatus(nodeId, keys = this.#indexPublishKeys(nodeId)) {
+    return keys && (this.repository.getStateMeta(keys.state) || (keys.local ? 'pending' : null));
+  }
+
+  #indexPublishView(nodeId, stats) {
+    const keys = this.#indexPublishKeys(nodeId);
+    const state = this.#indexPublishStatus(nodeId, keys);
+    const cloudSyncReadiness = state && state !== 'completed' ? this.#cloudSyncReadiness(nodeId, stats) : null;
+    const cloudSync = cloudSyncReadiness ? state : null;
+    return {
+      cloudSync, cloudSyncReadiness,
+      cloudSyncError: cloudSync === 'error' && cloudSyncReadiness === 'ready'
+        ? JSON.parse(this.repository.getStateMeta(keys.error) || 'null') : null,
+    };
+  }
+
+  #markIndexPending(nodeId) {
+    const keys = this.#indexPublishKeys(nodeId);
+    if (keys) {
+      this.repository.setStateMeta(keys.state, 'pending');
+      this.repository.setStateMeta(keys.error, '');
     }
   }
 
@@ -748,10 +846,8 @@ export class CalculateService {
       priority(a.state) - priority(b.state) || b.updatedAt.localeCompare(a.updatedAt)) };
   }
 
-  #canPublishCloudIndex(nodeId, retry = false) {
-    const mounted = this.nodeIndexes.get(nodeId);
-    if (!mounted?.remotePath) return false;
-    const state = this.repository.getStateMeta(`cloud-index:${mounted.file}`);
+  #canPublishIndex(nodeId, retry = false) {
+    const state = this.#indexPublishStatus(nodeId);
     return (state === 'pending' || (retry && state === 'error'))
       && this.#cloudSyncReadiness(nodeId) === 'ready';
   }
@@ -759,8 +855,9 @@ export class CalculateService {
   async #publishWorkingIndex(nodeId, onStep, { retry = false } = {}) {
     const mounted = this.nodeIndexes.get(nodeId);
     if (!mounted) return;
-    if (!mounted.remotePath) return mounted.repository.checkpoint();
-    if (!this.#canPublishCloudIndex(nodeId, retry)) return;
+    const keys = this.#indexPublishKeys(nodeId);
+    if (!keys) return mounted.repository.checkpoint();
+    if (!this.#canPublishIndex(nodeId, retry)) return;
     let step = '准备本机数据库副本';
     const update = this.#beginBackgroundTask('publish', nodeId);
     const report = (value) => {
@@ -773,19 +870,21 @@ export class CalculateService {
       await this.#persistNodeIndex(nodeId, report);
       update({ state: 'completed', phase: null });
     } catch (error) {
-      const failure = cloudSyncFailure(step, error);
+      const sqliteCode = keys.local && Number.isInteger(error.errcode) ? error.errcode & 0xff : null;
+      const code = [5, 6].includes(sqliteCode) ? 'LOCAL_INDEX_BUSY'
+        : [3, 8, 14].includes(sqliteCode) ? 'LOCAL_INDEX_NOT_WRITABLE'
+          : sqliteCode === 13 ? 'ENOSPC' : null;
+      const failure = cloudSyncFailure(step, code ? { code } : error);
       update({ state: 'failed', error: `${step}：${failure.message}` });
-      this.repository.setStateMeta(`cloud-index-error:${mounted.file}`, JSON.stringify(failure));
-      this.repository.setStateMeta(`cloud-index:${mounted.file}`, 'error');
+      this.repository.setStateMeta(keys.error, JSON.stringify(failure));
+      this.repository.setStateMeta(keys.state, 'error');
     }
   }
 
   async publishNodeIndex(nodeId, compact = false) {
     return this.#writeNodeIndex(nodeId, async () => {
       await this.#ensureNodeIndex(nodeId);
-      if (this.nodeIndexes.get(nodeId)?.remotePath) {
-        await this.#publishWorkingIndex(nodeId, undefined, { retry: true });
-      }
+      await this.#publishWorkingIndex(nodeId, undefined, { retry: true });
       return compact ? { ok: true } : this.getNodeDatabase(nodeId);
     });
   }
@@ -983,10 +1082,11 @@ export class CalculateService {
 
   #dispatchAutomaticWork() {
     const active = [...this.backgroundTasks.values()];
-    let slots = AUTO_TASK_LIMIT - active.length;
-    if (slots <= 0) return;
+    let slots = AUTO_TASK_LIMIT - active.filter(({ id }) => id !== this.automaticCloudInventoryTaskId).length;
+    if (slots <= 0 && this.automaticCloudInventoryTaskId) return;
     const roots = this.graph.listNodes().filter(({ id, enabled }) => enabled && this.repository.getNodeConfig(id));
     const rootIds = new Set(roots.map(({ id }) => id));
+    const cloudRoots = new Set(roots.filter(({ type }) => type === 'baidu').map(({ id }) => id));
     for (const [id, run] of this.directoryRuns) {
       if (run.pending && !rootIds.has(id)) {
         this.directoryRuns.delete(id);
@@ -1004,7 +1104,8 @@ export class CalculateService {
     }).map(({ id }) => id));
     const candidates = new Map(AUTO_STAGES.map((stage) => [stage, []]));
     const busy = new Set([...active.map(({ nodeId }) => nodeId), ...[...this.automaticJobs.values()].map(({ id }) => id)]);
-    const isBusy = (id) => busy.has(id) || this.indexWriters.has(id) || this.browsedInventories.has(id);
+    const isBusy = (id) => busy.has(id) || this.indexWriters.has(id) || this.browsedInventories.has(id)
+      || this.pendingMediaRuns.has(id);
     const failedPaths = new Map();
     // Use the directory's own saved listing. A pending sibling or a different root cannot hold it back.
     for (const id of this.#fileSourceIds()) {
@@ -1037,24 +1138,45 @@ export class CalculateService {
         const nextMedia = stats.analyzedFiles < stats.mediaFiles
           && index.nextUnanalyzedMediaType(id, this.getNodeConfig(id).rootPath, node.type === 'photos');
         if (nextMedia) candidates.get(nextMedia).push(id);
-        else if (this.#canPublishCloudIndex(id)) candidates.get('publish').push(id);
+        else if (this.#canPublishIndex(id)) candidates.get('publish').push(id);
       }
     }
 
+    const canStartRoot = (id) => !this.directoryRuns.has(id) && !isBusy(id)
+      && (this.automaticRetryAt.get(`inventory:${id}`) ?? 0) <= Date.now();
+    // One cloud directory at a time, alongside the five regular slots.
+    if (!this.automaticCloudInventoryTaskId) {
+      const first = [...inventory].find((id) => cloudRoots.has(id) && canStartRoot(id));
+      if (first) {
+        busy.add(first);
+        this.#startAutomaticDirectoryDiscovery(first);
+      } else {
+        for (const run of this.directoryRuns.values()) {
+          if (!cloudRoots.has(run.nodeId) || !run.pending?.length) continue;
+          const index = run.pending.findIndex(({ id }) => !isBusy(id));
+          if (index < 0) continue;
+          const [parent] = run.pending.splice(index, 1);
+          busy.add(parent.id);
+          this.#runAutomaticDirectory(run, parent);
+          break;
+        }
+      }
+    }
+
+    if (slots <= 0) return;
     const start = (id) => { busy.add(id); slots--; };
     for (const stage of AUTO_STAGES) {
       if (!slots) break;
       if (stage === 'inventory') {
         for (const id of inventory) {
           if (!slots) break;
-          if (this.directoryRuns.has(id) || isBusy(id)
-            || (this.automaticRetryAt.get(`inventory:${id}`) ?? 0) > Date.now()) continue;
+          if (cloudRoots.has(id) || !canStartRoot(id)) continue;
           start(id);
           this.#startAutomaticDirectoryDiscovery(id);
         }
         while (slots) {
           const ready = [...this.directoryRuns.values()]
-            .filter((run) => run.pending?.length && rootIds.has(run.nodeId))
+            .filter((run) => run.pending?.length && rootIds.has(run.nodeId) && !cloudRoots.has(run.nodeId))
             .sort((a, b) => a.active - b.active);
           let launched = false;
           for (const run of ready) {
@@ -1093,7 +1215,7 @@ export class CalculateService {
     if (stage === 'fingerprint') return !(await this.#fillMissingFingerprints(id)).failed;
     if (stage === 'publish') {
       await this.#writeNodeIndex(id, () => this.#publishWorkingIndex(id));
-      return !this.#canPublishCloudIndex(id);
+      return !this.#canPublishIndex(id);
     }
     await this.startMediaAnalysis(id, { mediaType: stage, automatic: true });
     const analysis = await this.waitForMediaAnalysis(id, stage);
@@ -1113,9 +1235,11 @@ export class CalculateService {
     const { nodeId } = run;
     const definition = this.graph.getNode(nodeId);
     const photos = definition.type === 'photos';
+    const cloud = definition.type === 'baidu';
     const isCurrent = () => this.directoryRuns.get(nodeId) === run;
-    const update = this.#beginBackgroundTask(definition.type === 'baidu' ? 'cloud_inventory' : 'inventory', parent.id,
+    const update = this.#beginBackgroundTask(cloud ? 'cloud_inventory' : 'inventory', parent.id,
       { current: parent.path || (photos ? '系统图库' : '根目录') });
+    if (cloud) this.automaticCloudInventoryTaskId = update.id;
     run.active++;
     const work = async () => {
       const progress = (phase, listedFiles = 0, total = null) => {
@@ -1171,6 +1295,7 @@ export class CalculateService {
         run.inventoryErrors.set(parent.path, error);
         update({ state: 'failed', phase: null, error });
       } finally {
+        if (cloud) this.automaticCloudInventoryTaskId = null;
         run.activities.delete(parent.path);
         if (run.progress.path === parent.path) {
           Object.assign(run.progress, run.activities.values().next().value
@@ -1314,7 +1439,8 @@ export class CalculateService {
                 await this.#writeNodeIndex(parent.id, async () => {
                   await this.#scanNode(parent.id, definition.type !== 'baidu', { listed, isCurrent }, undefined,
                     { listingOnly: this.automaticScheduling });
-                  if (!this.automaticScheduling && isCurrent() && this.#canPublishCloudIndex(parent.id)) deferredPublishes.add(parent.id);
+                  if (definition.type === 'baidu' && !this.automaticScheduling && isCurrent()
+                    && this.#canPublishIndex(parent.id)) deferredPublishes.add(parent.id);
                 });
               }
             } catch (cause) {
@@ -1466,6 +1592,7 @@ export class CalculateService {
     }
     this.graph = draft;
     if (node.id !== current.id) {
+      this.#markIndexPending(node.id);
       const wasRunning = this.directoryRuns.has(current.id);
       const snapshot = this.directorySnapshots.get(current.id);
       if (snapshot) this.directorySnapshots.set(node.id, snapshot);
@@ -2042,7 +2169,8 @@ export class CalculateService {
   #contentEntries(node, rows, cached = false) {
     return rows.filter((entry) => entry.name !== NODE_INDEX_DIRECTORY
       && (node.type !== 'folder' || !isMacVolumeMetadataPath(entry.path))).map((entry) => {
-      const type = entry.kind === 'file' ? entry.mediaType || mediaType(entry.path) : null;
+      const type = entry.kind === 'file' && entry.metadata?.appleDouble !== true
+        ? entry.mediaType || mediaType(entry.path) : null;
       const { id, name, path, kind, size, modifiedAt, md5 } = entry;
       return { id, name, path, kind, size, modifiedAt, md5, mediaType: type,
         thumbnailUrl: !cached && type && node.type === 'baidu' ? this.#rememberBaiduThumbnail(node.id, entry) : null };
@@ -2084,19 +2212,13 @@ export class CalculateService {
       const repository = await this.#openLocalPanelIndex(nodeId);
       const state = repository.getNodeDatabase(nodeId);
       const indexStats = this.#indexedFileStats(nodeId);
-      const mounted = this.nodeIndexes.get(nodeId);
-      const pending = mounted?.remotePath ? this.repository.getStateMeta(`cloud-index:${mounted.file}`) || null : null;
-      const cloudSyncReadiness = pending ? this.#cloudSyncReadiness(nodeId, indexStats) : null;
-      const cloudSync = cloudSyncReadiness ? pending : null;
       const config = this.getNodeConfig(nodeId);
       const overrides = this.#mediaTagEdits().overrides;
       const { summary, pendingMediaTypes } = repository.getNodePanelSummary(nodeId,
         config.rootPath ? `${config.rootPath.replace(/\/+$/, '')}/` : '', this.getNode(nodeId).type === 'photos', overrides);
       const ids = paths.map((path) => fileId(nodeId, path));
       const compute = repository.getNodeComputeIndex(nodeId, overrides, ids);
-      return { nodeId, ...state, indexStats, summary, pendingMediaTypes, cloudSync, cloudSyncReadiness,
-        cloudSyncError: cloudSync === 'error' && cloudSyncReadiness === 'ready'
-          ? JSON.parse(this.repository.getStateMeta(`cloud-index-error:${mounted.file}`) || 'null') : null,
+      return { nodeId, ...state, indexStats, summary, pendingMediaTypes, ...this.#indexPublishView(nodeId, indexStats),
         models: [], files: ids.flatMap((id) => {
           const file = repository.getFile(id);
           return file?.nodeId === nodeId ? [{ ...file, metadata: {}, analysisEligible: Boolean(file.mediaType),
@@ -2422,6 +2544,35 @@ export class CalculateService {
     return pending;
   }
 
+  async resolveCleanupFileLocation(nodeId, fileId) {
+    let definition;
+    try { definition = this.getNode(nodeId); } catch { throw duplicateConflict('存储节点已不可用'); }
+    if (definition.type !== 'folder' || !definition.enabled) throw duplicateConflict('此文件不在可用的本地文件夹中');
+    try {
+      return await this.#withIndexOperation(nodeId, async () => {
+        const repository = await this.#ensureNodeIndex(nodeId, true);
+        const file = repository?.getFile(fileId);
+        if (file?.nodeId !== nodeId || file.kind !== 'file') throw duplicateConflict('文件清单记录已失效，请重新检查');
+        const { absolute } = await this.createIoNode(nodeId).resolveReadableFile(file.path);
+        return absolute;
+      });
+    } catch (error) {
+      if (error.code === 'DUPLICATE_CLEANUP_CONFLICT') throw error;
+      throw duplicateConflict('文件或文件夹已不可访问，请确认磁盘仍已连接');
+    }
+  }
+
+  async revealCleanupFile(nodeId, fileId) {
+    if (process.platform !== 'darwin') throw duplicateConflict('当前系统不支持在 Finder 中打开文件夹');
+    const absolute = await this.resolveCleanupFileLocation(nodeId, fileId);
+    try {
+      await execFileAsync('/usr/bin/open', ['-R', absolute]);
+    } catch {
+      throw duplicateConflict('无法在 Finder 中打开此文件夹');
+    }
+    return { ok: true };
+  }
+
   async configureNode(nodeId, input) {
     const definition = this.graph.getNode(nodeId);
     if (definition.type === 'folder') {
@@ -2523,6 +2674,7 @@ export class CalculateService {
           ? old.metadata.appleDouble : undefined;
         const appleDouble = saved ?? await readAppleDouble(status.root || this.getNodeConfig(nodeId).root, normalized);
         if (appleDouble !== null) normalized.metadata = { ...normalized.metadata, appleDouble };
+        if (appleDouble === true) normalized.mediaType = null;
       }
       if (child.kind === 'file' && node.type !== 'baidu' && node.supports('fingerprint')) {
         const old = previous.get(child.path);
@@ -2868,6 +3020,7 @@ export class CalculateService {
       files: this.#withCatalogAnalysis(cached.files, cached.nodes).map(({ indexedAt, ...file }) => ({
         ...file, deleteVersion: cleanupVersion({ ...file, indexedAt }),
         deleteUnavailable: singleDeleteAvailability(types.get(file.nodeId)),
+        canReveal: process.platform === 'darwin' && types.get(file.nodeId) === 'folder',
       })),
     };
   }
@@ -3032,7 +3185,10 @@ export class CalculateService {
         this.cleanupDeletionRevision += 1;
         let warning = null;
         for (const alias of aliases) {
-          try { alias.repository.deleteIndexedFile(alias.nodeId, alias.id); }
+          try {
+            alias.repository.deleteIndexedFile(alias.nodeId, alias.id);
+            this.#markIndexPending(alias.nodeId);
+          }
           catch (error) {
             console.error(error);
             warning = '文件已删除，但部分清单未更新。';
@@ -3181,22 +3337,12 @@ export class CalculateService {
     const files = repository.listFiles({ nodeId });
     const fileRows = files.filter((file) => file.kind === 'file');
     const compute = repository.getNodeComputeIndex(nodeId, this.#mediaTagEdits().overrides);
-    const mounted = this.nodeIndexes.get(nodeId);
-    const pendingCloudSync = mounted?.remotePath
-      ? this.repository.getStateMeta(`cloud-index:${mounted.file}`) || null
-      : null;
     const indexStats = this.#indexedFileStats(nodeId);
-    const cloudSyncReadiness = pendingCloudSync ? this.#cloudSyncReadiness(nodeId, indexStats) : null;
-    const cloudSync = cloudSyncReadiness ? pendingCloudSync : null;
     return {
       nodeId,
       ...state,
       indexStats,
-      cloudSync,
-      cloudSyncReadiness,
-      cloudSyncError: cloudSync === 'error' && cloudSyncReadiness === 'ready'
-        ? JSON.parse(this.repository.getStateMeta(`cloud-index-error:${mounted.file}`) || 'null')
-        : null,
+      ...this.#indexPublishView(nodeId, indexStats),
       summary: {
         entries: files.length,
         files: fileRows.length,
@@ -3454,8 +3600,13 @@ export class CalculateService {
           try { nodeNames.set(file.nodeId, this.getNode(file.nodeId)); }
           catch { nodeNames.set(file.nodeId, null); }
         }
+        const node = nodeNames.get(file.nodeId);
+        const scope = this.directoryScopes.get(file.nodeId);
+        const rootName = node && scope ? this.graph.getNode(scope.rootId).name : null;
+        const nodePath = rootName ? [rootName, ...scope.path.split('/').filter(Boolean)].join(' / ') : node?.name ?? null;
         return {
           id: file.id, nodeId: file.nodeId, name: file.name, path: file.path, nodeName: nodeNames.get(file.nodeId)?.name ?? null,
+          nodePath, canReveal: process.platform === 'darwin' && node?.type === 'folder' && node.enabled,
           deleteVersion: cleanupVersion(file),
           deleteUnavailable: singleDeleteAvailability(nodeNames.get(file.nodeId)?.type)
             ?? (nodeNames.get(file.nodeId)?.enabled ? null : '文件夹节点未启用'),
@@ -3556,6 +3707,7 @@ export class CalculateService {
             deleted.add(file.id);
             try {
               copy.repository.deleteIndexedFile(file.nodeId, file.id);
+              this.#markIndexPending(file.nodeId);
             } catch (error) {
               console.error(error);
               stopped = { ...describe(file, error), message: '文件已删除，但清单未更新，请重新建立该节点的文件清单' };
@@ -3847,22 +3999,68 @@ export class CalculateService {
   }
 
   getMediaAnalysisStatus(nodeId, mediaType) {
-    this.getNode(nodeId);
+    const { type } = this.getNode(nodeId);
     const value = this.repository.getStateMeta(`media-analysis:${nodeId}:${mediaType}`);
     if (!value) return null;
     const state = JSON.parse(value);
     if (state.state === 'running' && this.mediaAnalysisRuns.get(nodeId)?.mediaType !== mediaType) {
-      return { ...state, state: 'interrupted', phase: null, current: null };
+      Object.assign(state, { state: 'interrupted', phase: null, current: null });
+    }
+    if (type === 'folder' && state.state !== 'running' && state.failures.length) {
+      const index = this.#indexRepository(nodeId);
+      const failures = state.failures.filter(({ id, path }) => (
+        !isAppleDoublePath(path) || index.getFile(id)?.metadata.appleDouble !== true
+      ));
+      state.total -= state.failures.length - failures.length;
+      state.failures = failures;
     }
     return state;
   }
 
-  async startMediaAnalysis(nodeId, { mediaType, retry = false, downloadPhotosOriginal = false, automatic = false } = {}) {
+  async startPendingMediaAnalysis(nodeId) {
+    const { enabled, type } = this.getNode(nodeId);
+    if (!enabled) throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '该节点已停用');
+    const existing = this.pendingMediaRuns.get(nodeId);
+    if (existing) return existing.ready;
+    this.#assertIndexIdle(nodeId);
+    const batch = {};
+    this.pendingMediaRuns.set(nodeId, batch);
+    batch.ready = (async () => {
+      const index = await this.#ensureNodeIndex(nodeId, true);
+      if (!index?.getNodeDatabase(nodeId).exists) {
+        throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '请先保存文件清单');
+      }
+      const queue = index.unanalyzedMediaTypes(nodeId, this.getNodeConfig(nodeId).rootPath, type === 'photos');
+      if (!queue.length) return { started: [] };
+      const [first, ...remaining] = queue;
+      await this.startMediaAnalysis(nodeId, { mediaType: first }, batch);
+      batch.done = (async () => {
+        await this.waitForMediaAnalysis(nodeId, first);
+        for (const mediaType of remaining) {
+          while (this.indexWriters.has(nodeId) && !this.directoryDiscoveriesStopped) await this.indexWriters.get(nodeId);
+          if (this.directoryDiscoveriesStopped || !this.repository.db.isOpen || !this.getNode(nodeId).enabled) break;
+          await this.startMediaAnalysis(nodeId, { mediaType }, batch);
+          await this.waitForMediaAnalysis(nodeId, mediaType);
+        }
+      })().catch(() => { /* Each analysis records its own failure in the task history. */ });
+      return { started: queue };
+    })();
+    void batch.ready.then(() => batch.done, () => {}).finally(() => {
+      this.pendingMediaRuns.delete(nodeId);
+      this.#scheduleAutomaticWork();
+    });
+    return batch.ready;
+  }
+
+  async startMediaAnalysis(nodeId, { mediaType, retry = false, downloadPhotosOriginal = false, automatic = false } = {}, batch = null) {
     if (mediaType !== 'image' && mediaType !== 'video') {
       throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '请选择分析图片或分析视频');
     }
     const running = this.mediaAnalysisRuns.get(nodeId);
     if (running?.mediaType === mediaType) return running.ready;
+    if (this.pendingMediaRuns.has(nodeId) && this.pendingMediaRuns.get(nodeId) !== batch) {
+      throw graphError(GRAPH_ERROR_CODES.NODE_IN_USE, '该节点已在启动待分析任务');
+    }
     this.#assertIndexIdle(nodeId);
     const key = `media-analysis:${nodeId}:${mediaType}`;
     let ready;
@@ -3881,14 +4079,28 @@ export class CalculateService {
         throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, this.getNode(nodeId).type === 'photos'
           ? '请先扫描系统图库' : '请先扫描文件（清单与 MD5）');
       }
-      const compute = index.getNodeComputeIndex(nodeId);
       const previousFailures = new Set(previous?.failures.map((file) => file.id));
       const isRootMedia = this.#rootMediaFilter(nodeId);
-      const files = index.listFiles({ nodeId, kind: 'file' }).filter((file) => (
-        isRootMedia(file) && file.mediaType === mediaType && !compute.files[file.id]?.clipVectors
-        && (!retry || previousFailures.has(file.id))
-      ));
       const type = this.getNode(nodeId).type;
+      let candidates = index.listFiles({ nodeId, kind: 'file', mediaType }).filter(isRootMedia);
+      const unverified = new Set();
+      if (type === 'folder') {
+        const root = this.getNodeConfig(nodeId).root;
+        const sidecars = candidates.filter(({ path, metadata }) => isAppleDoublePath(path) && metadata.appleDouble !== false);
+        const checks = new Map();
+        for (let offset = 0; offset < sidecars.length; offset += 32) {
+          await Promise.all(sidecars.slice(offset, offset + 32).map(async (file) => {
+            const status = file.metadata.appleDouble ?? await this.#classifyAppleDouble(root, file);
+            if (status === null) unverified.add(file.id);
+            else checks.set(file.id, status);
+          }));
+        }
+        index.saveMediaSidecarChecks(nodeId, [...checks]);
+        if ([...checks.values()].includes(true)) this.#markIndexPending(nodeId);
+        candidates = candidates.filter(({ id }) => checks.get(id) !== true);
+      }
+      const compute = index.getNodeComputeIndex(nodeId);
+      const files = candidates.filter(({ id }) => !compute.files[id]?.clipVectors && (!retry || previousFailures.has(id)));
       if (files.length && (type === 'baidu' || type === 'photos')) {
         const status = await this.#probeNodeStatus(nodeId);
         if (status.state !== 'ready') {
@@ -3923,8 +4135,8 @@ export class CalculateService {
       save();
       ready(JSON.parse(JSON.stringify(state)));
       try {
-        await this.#processMediaFiles(nodeId, files, state, save, downloadPhotosOriginal === true);
-        if (state.succeeded && (!automatic || type !== 'baidu')) {
+        await this.#processMediaFiles(nodeId, files, state, save, downloadPhotosOriginal === true, unverified);
+        if (state.succeeded && (!automatic || !this.#indexPublishKeys(nodeId))) {
           await this.#publishWorkingIndex(nodeId, () => {
             if (state.phase === 'publishing') return;
             state.phase = 'publishing';
@@ -3953,7 +4165,7 @@ export class CalculateService {
     return this.getMediaAnalysisStatus(nodeId, mediaType);
   }
 
-  async #processMediaFiles(nodeId, files, state, save, downloadPhotosOriginal) {
+  async #processMediaFiles(nodeId, files, state, save, downloadPhotosOriginal, unverified) {
     if (!files.length) return;
     const node = this.createIoNode(nodeId);
     const remote = node.type === 'baidu';
@@ -4027,6 +4239,10 @@ export class CalculateService {
       try {
         const sources = [];
         for (const file of batch) {
+          if (unverified.has(file.id)) {
+            fail(file, '无法确认文件类型，请刷新目录清单后重试');
+            continue;
+          }
           try {
             if (photos) {
               report('downloading', file);

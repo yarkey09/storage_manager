@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Copy, FileImage, HardDrive, RefreshCw, ScanLine, Trash2 } from 'lucide-react';
+import { Copy, FileImage, FolderOpen, HardDrive, RefreshCw, ScanLine, Trash2 } from 'lucide-react';
 import { api, ApiRequestError } from './api';
 import { FileDetails, FileThumbnail, fileSize } from './CatalogWorkspace';
 import type { CleanupCategory, CleanupDeleteTarget, CleanupFile, CleanupPage } from './types';
@@ -168,10 +168,13 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
                           <td><button type="button" className="catalog-file" onClick={() => setSelected(file)} title={file.path}>
                             <FileThumbnail file={file} /><span><strong>{file.name}</strong><small>{file.path}</small></span>
                           </button></td>
-                          <td className="catalog-source">{file.nodePath || nodes.find((node) => node.id === file.nodeId)?.name || file.nodeId}</td>
+                          <td className="catalog-source" title={file.nodePath}>{file.nodePath || nodes.find((node) => node.id === file.nodeId)?.name || '节点不可用'}</td>
                           {category !== 'large' && <td>{file.reason === 'resolution' ? `${file.width} × ${file.height}` : REASONS[file.reason]}</td>}
                           <td>{fileSize(file.size)}</td>
-                          <td className="cleanup-file-action"><CleanupDeleteButton file={file} onClick={() => setDeletingFile(file)} /></td>
+                          <td className="cleanup-file-action"><div className="cleanup-row-actions">
+                            <CleanupRevealButton file={file} />
+                            <CleanupDeleteButton file={file} onClick={() => setDeletingFile(file)} />
+                          </div></td>
                         </tr>
                       ))}
                     </tbody>
@@ -185,6 +188,32 @@ function CleanupCandidates({ tab, active, revision, onDeleted }: {
           {deletingFile && <CleanupDeleteDialog file={deletingFile} location={deletingFile.nodePath}
             onClose={() => setDeletingFile(null)} onDeleted={onDeleted} />}
         </section>
+  );
+}
+
+export function CleanupRevealButton({ file }: { file: CleanupDeleteTarget }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  if (!file.canReveal) return null;
+  const reveal = async () => {
+    setPending(true);
+    setError('');
+    try {
+      await api.revealCleanupFile(file.nodeId, file.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法打开文件夹');
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="cleanup-reveal-control">
+      <button type="button" className="ghost-button cleanup-reveal-button" disabled={pending} onClick={() => void reveal()}
+        aria-label={`打开 ${file.name} 所在文件夹`} title="在 Finder 中定位文件">
+        <FolderOpen size={13} aria-hidden="true" />{pending ? '正在打开…' : '打开文件夹'}
+      </button>
+      {error && <small className="cleanup-reveal-error" role="alert">{error}</small>}
+    </div>
   );
 }
 

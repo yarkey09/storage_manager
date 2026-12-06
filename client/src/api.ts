@@ -161,6 +161,11 @@ export const api = {
     request<{ ok: true }>(`/api/nodes/${encodeURIComponent(id)}/publish-index?compact=1`, { method: 'POST' }),
   mediaAnalysisStatus: (id: string) =>
     request<{ analyses?: MediaAnalyses; analysis?: MediaAnalysisStatus | null }>(`/api/nodes/${encodeURIComponent(id)}/media-analysis`),
+  startPendingMediaAnalysis: (id: string) =>
+    request<{ started: AnalysisMediaType[] }>(`/api/nodes/${encodeURIComponent(id)}/media-analysis`, {
+      method: 'POST',
+      body: JSON.stringify({ pending: true }),
+    }),
   startMediaAnalysis: (id: string, mediaType: AnalysisMediaType, retry: boolean, downloadPhotosOriginal = false) =>
     request<{ analysis: MediaAnalysisStatus }>(`/api/nodes/${encodeURIComponent(id)}/media-analysis`, {
       method: 'POST',
@@ -209,6 +214,10 @@ export const api = {
   deleteCleanupFile: (nodeId: string, fileId: string, version: string, context?: { snapshotId: string; groupId: string }) =>
     request<{ warning: string | null }>('/api/cleanup/delete-file', {
       method: 'POST', body: JSON.stringify({ confirmed: true, nodeId, fileId, version, ...context }),
+    }),
+  revealCleanupFile: (nodeId: string, fileId: string) =>
+    request<{ ok: boolean }>('/api/cleanup/reveal-file', {
+      method: 'POST', body: JSON.stringify({ nodeId, fileId }),
     }),
   cleanup: (category: CleanupCategory, nodeId: string, minBytes: number, offset: number, limit: number, refresh: boolean, signal: AbortSignal) =>
     request<CleanupPage>(`/api/cleanup?${new URLSearchParams({

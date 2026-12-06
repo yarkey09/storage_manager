@@ -71,7 +71,7 @@ import {
 import { api, ApiRequestError, catalogThumbnailUrl, nodeThumbnailUrl } from './api';
 import { AuthorizationWorkspace } from './AuthorizationWorkspace';
 import { CatalogWorkspace, FileDetails } from './CatalogWorkspace';
-import { CleanupDeleteButton, CleanupDeleteDialog, CleanupWorkspace, type CleanupTab } from './CleanupWorkspace';
+import { CleanupDeleteButton, CleanupDeleteDialog, CleanupRevealButton, CleanupWorkspace, type CleanupTab } from './CleanupWorkspace';
 import { WorkspacePagination, WorkspaceState } from './workspace-ui';
 import { GraphNodeSearch } from './GraphNodeSearch';
 import { MediaTagsWorkspace } from './MediaTagsWorkspace';
@@ -209,6 +209,7 @@ type StorageNodeData = {
   inventoryError?: string | null;
   inventoryWaiting?: boolean;
   taskStatus: CardTaskStatus;
+  analysisAction?: { starting: boolean; start: () => void };
   listingStats?: ListingStats;
   indexStats?: NodeStatus['indexStats'];
 };
@@ -256,7 +257,7 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
     detail: '图片与视频数量来自实时目录。',
   };
   if (media.mediaCount === 0) return {
-    tone: 'idle', text: '无需媒体分析', detail: '文件清单已获取，当前目录没有可分析的图片或视频。',
+    tone: 'completed', text: '无需媒体分析', detail: '文件清单已获取，当前目录没有可分析的图片或视频。',
   };
   const remaining = media.mediaCount - media.analyzed;
   if (remaining > 0) return {
@@ -267,6 +268,13 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
     tone: 'completed', text: '任务完成',
     detail: '当前图片和视频均已分析。',
   };
+}
+
+function canStartCardAnalysis(data: StorageNodeData, tasks: BackgroundTask[], known: boolean) {
+  const media = nodeMediaState(data.indexStats);
+  return known && data.node.enabled && data.status?.state === 'ready'
+    && media.kind === 'saved' && media.analyzed < media.mediaCount
+    && !tasks.some((task) => task.state === 'running' || task.state === 'pending');
 }
 
 type DirectoryToggle = {
@@ -427,6 +435,19 @@ function StorageNode({ data, selected }: NodeProps<CanvasNode>) {
     <span>{taskStatus.text}</span>
     {!!taskStatus.more && <b aria-label={`另有 ${taskStatus.more} 项任务`}>+{taskStatus.more}</b>}
   </span>;
+  const taskControl = <span className="flow-node-task-control">
+    {taskBadge}
+    {data.analysisAction && (
+      <button type="button" className="flow-node-task-start nodrag nopan"
+        aria-label={`开始分析 CLIP 与标签：${node.name}`}
+        disabled={data.analysisAction.starting}
+        onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); }}
+        onClick={(event) => { event.stopPropagation(); data.analysisAction?.start(); }}>
+        {data.analysisAction.starting ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+        {data.analysisAction.starting ? '正在启动' : '开始分析'}
+      </button>
+    )}
+  </span>;
   return (
     <div className={`flow-node ${directory ? 'is-directory' : ''} ${selected ? 'is-selected' : ''} ${!node.enabled ? 'is-disabled' : ''}`}
       style={{ width: NODE_CARD_WIDTH, height: directory ? DIRECTORY_CARD_HEIGHT : undefined }}>
@@ -437,7 +458,7 @@ function StorageNode({ data, selected }: NodeProps<CanvasNode>) {
         <div className="flow-node-copy">
           <strong title={node.name}>{node.name}</strong>
           {!directory && <span>{node.type === 'folder' ? '本地文件夹' : providerNames[node.type]} · {photos ? '只读' : role} · 连线 {connections?.incoming ?? 0} 入 / {connections?.outgoing ?? 0} 出</span>}
-          {directory ? taskBadge : appLabel}
+          {directory ? taskControl : appLabel}
         </div>
         <span className="flow-node-status" data-state={state} title={status?.error || undefined}>
           <i className={`state-dot state-${state}`} aria-hidden="true" />{stateLabel(state)}
@@ -451,7 +472,7 @@ function StorageNode({ data, selected }: NodeProps<CanvasNode>) {
             <dt>清单</dt><dd><strong title={inventoryError || undefined}>{inventory}</strong>
               {inventoryDetail && <small title={inventoryDetail}>{inventoryDetail}</small>}</dd>
           </div>}
-          <div><dt>任务</dt><dd>{taskBadge}</dd></div>
+          <div><dt>任务</dt><dd>{taskControl}</dd></div>
         </dl>
       )}
       <dl className="flow-node-metrics">
@@ -602,10 +623,13 @@ function App() {
   const [tasks, setTasks] = useState<SyncTask[]>([]);
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[] | null>(null);
   const [backgroundTaskFilter, setBackgroundTaskFilter] = useState<TaskFilter>('active');
-  const visibleBackgroundTasks = useMemo(
-    () => backgroundTasks?.filter((task) => matchesTaskFilter(task, backgroundTaskFilter)) ?? null,
-    [backgroundTasks, backgroundTaskFilter],
-  );
+  const visibleBackgroundTasks = useMemo(() => {
+    const visible = backgroundTasks?.filter((task) => matchesTaskFilter(task, backgroundTaskFilter));
+    if (backgroundTaskFilter === 'active') {
+      visible?.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    }
+    return visible ?? null;
+  }, [backgroundTasks, backgroundTaskFilter]);
   const [backgroundTaskError, setBackgroundTaskError] = useState(false);
   const [backgroundTaskRefresh, setBackgroundTaskRefresh] = useState(0);
   const [duplicateResult, setDuplicateResult] = useState<DuplicateCheckResult | null>(null);
@@ -926,6 +950,27 @@ function App() {
     return result;
   }, [backgroundTasks]);
   const taskStatusKnown = backgroundTasks !== null && !backgroundTaskError;
+  const startingCardAnalyses = useRef(new Set<string>());
+  const [cardAnalysisRequests, setCardAnalysisRequests] = useState<string[]>([]);
+  const startCardAnalysis = useCallback(async (id: string) => {
+    if (startingCardAnalyses.current.has(id)) return;
+    startingCardAnalyses.current.add(id);
+    setCardAnalysisRequests([...startingCardAnalyses.current]);
+    try {
+      const { started } = await api.startPendingMediaAnalysis(id);
+      notify('success', started.length ? '已启动待分析任务' : '暂无待分析文件');
+      try {
+        setBackgroundTasks((await api.backgroundTasks()).tasks);
+      } catch { /* The regular refresh will pick up the task. */ }
+    } catch (error) {
+      notify('error', error instanceof Error ? error.message : '无法启动媒体分析');
+    } finally {
+      setBackgroundTaskRefresh((value) => value + 1);
+      refreshDirectoryStats();
+      startingCardAnalyses.current.delete(id);
+      setCardAnalysisRequests([...startingCardAnalyses.current]);
+    }
+  }, [notify, refreshDirectoryStats]);
 
   const { layoutNodes, directoryEdges, layoutGroups } = useMemo(() => {
     const roleCounts = new Map<number, number>();
@@ -1079,11 +1124,16 @@ function App() {
     directoryTopologies, expandedDirectories, toggleBranch, discoverDirectories, focusBranchId, tasksByNode, taskStatusKnown, listingStats]);
 
   // Reuse measurements across renders so React Flow keeps handles mounted.
-  const measuredNodes = useMemo(() => layoutNodes.map((node) => {
+  const measuredNodes = useMemo(() => layoutNodes.map((original) => {
+    const id = original.data.node.id;
+    const starting = cardAnalysisRequests.includes(id);
+    const node = starting || canStartCardAnalysis(original.data, tasksByNode.get(id) ?? [], taskStatusKnown)
+      ? { ...original, data: { ...original.data, analysisAction: { starting, start: () => void startCardAnalysis(id) } } }
+      : original;
     const measured = nodeMeasurements[node.id];
     if (node.data.directory && measured?.height !== DIRECTORY_CARD_HEIGHT) return node;
     return measured ? { ...node, measured } : node;
-  }), [layoutNodes, nodeMeasurements]);
+  }), [layoutNodes, nodeMeasurements, cardAnalysisRequests, startCardAnalysis, tasksByNode, taskStatusKnown]);
 
   const rootPositions = useMemo(() => new Map(layoutNodes
     .filter((node) => !node.data.directory).map((node) => [node.id, node.position])), [layoutNodes]);
@@ -2004,8 +2054,10 @@ function NodeInspector({
   const [analyses, setAnalyses] = useState<MediaAnalyses>({ image: null, video: null });
   const [analysisApiReady, setAnalysisApiReady] = useState(false);
   const [legacyAnalysis, setLegacyAnalysis] = useState<MediaAnalysisStatus | null>(null);
+  const analysisTaskActive = (backgroundTasks ?? []).some((task) => task.nodeId === node.id
+    && task.type === 'media_analysis' && (task.state === 'pending' || task.state === 'running'));
   const analyzing = legacyAnalysis?.state === 'running'
-    || Object.values(analyses).some((analysis) => analysis?.state === 'running');
+    || analysisTaskActive || Object.values(analyses).some((analysis) => analysis?.state === 'running');
   const pendingTypes = new Set(database?.pendingMediaTypes);
 
   const loadFilePanel = useCallback(async (path?: string, starts = [0], save = true, cached = false) => {
@@ -2078,7 +2130,7 @@ function NodeInspector({
         setAnalysisApiReady(Boolean(next));
         setLegacyAnalysis(next ? null : legacy ?? null);
         if (next) setAnalyses(next);
-        if (legacy?.state === 'running' || (next && Object.values(next).some((analysis) => analysis?.state === 'running'))) {
+        if (analysisTaskActive || legacy?.state === 'running' || (next && Object.values(next).some((analysis) => analysis?.state === 'running'))) {
           timer = setTimeout(read, 1200);
         }
       } catch {
@@ -2087,7 +2139,7 @@ function NodeInspector({
     };
     void read();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [analyzing, node.id]);
+  }, [analysisTaskActive, analyzing, node.id]);
 
   const startAnalysis = (mediaType: keyof MediaAnalyses, retry: boolean) => void run(async () => {
     const { analysis: next } = await api.startMediaAnalysis(node.id, mediaType, retry, photos && downloadPhotosOriginal);
@@ -2297,11 +2349,11 @@ function NodeInspector({
                 <div className="index-analysis index-cloud">
                   {publishing
                     ? <span role="status">正在回传并校验节点数据库，请稍候。</span>
-                    : <span>{database.cloudSyncReadiness === 'inventory' ? '文件清单未确认，暂不回传网盘。'
-                      : database.cloudSyncReadiness === 'md5' ? 'MD5 尚未齐全，暂不回传网盘。'
-                      : database.cloudSyncReadiness === 'media' ? 'CLIP 与标签尚未全部完成，暂不回传网盘。'
-                      : database.cloudSync === 'error' ? '节点数据已保存在本机，网盘回传失败。'
-                      : '节点数据已齐全，等待回传网盘。'}</span>}
+                    : <span>{database.cloudSyncReadiness === 'inventory' ? '文件清单未确认，暂不回传。'
+                      : database.cloudSyncReadiness === 'md5' ? 'MD5 尚未齐全，暂不回传。'
+                      : database.cloudSyncReadiness === 'media' ? 'CLIP 与标签尚未全部完成，暂不回传。'
+                      : database.cloudSync === 'error' ? `结果已保存在本机，${node.type === 'baidu' ? '回传网盘' : '写回原目录'}失败。`
+                      : `节点数据已齐全，等待${node.type === 'baidu' ? '回传网盘' : '写回原目录'}。`}</span>}
                   {!publishing && database.cloudSyncError && (
                     <span role="status">
                       {database.cloudSyncError.step}：{database.cloudSyncError.message}
@@ -2782,8 +2834,14 @@ const DuplicateGroupSection = memo(function DuplicateGroupSection({ group, index
       </header>
       {group.cleanupUnavailable && <p className="duplicate-cleanup-note">{group.cleanupUnavailable}</p>}
       <div className="duplicate-files">
+        {!expanded && <div className="duplicate-file-row duplicate-columns">
+          <div className="duplicate-file">
+            <span className="duplicate-column-file">文件 / 路径</span><span>存储节点</span><span className="duplicate-column-date">修改时间</span>
+          </div>
+          <div className="cleanup-row-actions">操作</div>
+        </div>}
         {page.files.map((file, fileIndex) => {
-          const location = file.nodeName ? `${file.nodeName} / ${file.path}` : file.path;
+          const location = file.nodePath || file.nodeName || '节点不可用';
           return (
             <div className="duplicate-file-row" key={file.id}>
             <button
@@ -2800,12 +2858,16 @@ const DuplicateGroupSection = memo(function DuplicateGroupSection({ group, index
               />
               <span className="duplicate-file-details">
                 <strong title={file.name}>{file.name}</strong>
-                <span title={location}>{location}</span>
+                <span title={file.path}>{file.path}</span>
               </span>
+              <span className="duplicate-file-source" title={location}>{expanded && <small>存储节点 · </small>}{location}</span>
               <time dateTime={file.modifiedAt ?? undefined}>{formatTime(file.modifiedAt)}</time>
               <span className={page.offset + fileIndex === 0 ? 'keep-label' : 'review-label'}>{page.offset + fileIndex === 0 ? '保留基准' : '待审查'}</span>
             </button>
-              <CleanupDeleteButton file={file} disabled={working || pending} onClick={() => onDelete(file, group.id)} />
+              <div className="cleanup-row-actions">
+                <CleanupRevealButton file={file} />
+                <CleanupDeleteButton file={file} disabled={working || pending} onClick={() => onDelete(file, group.id)} />
+              </div>
             </div>
           );
         })}

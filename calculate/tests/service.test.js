@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import test from 'node:test';
@@ -160,7 +160,7 @@ test('cleanup excludes confirmed AppleDouble files from new and cached results b
       // Simulate an older per-node index and duplicate snapshot without classifications.
       const index = await CalculateRepository.open(join(folder, '.cubby', 'node.sqlite'));
       try {
-        index.upsertFiles('local', scanned.map((file) => ({ ...file, metadata: {} })), 'legacy', { catalogScope: 'direct' });
+        index.upsertFiles('local', scanned.map((file) => ({ ...file, mediaType: 'image', metadata: {} })), 'legacy', { catalogScope: 'direct' });
       } finally {
         index.close();
       }
@@ -200,6 +200,31 @@ test('cleanup excludes confirmed AppleDouble files from new and cached results b
       assert.equal(refreshed.checkedCount, 2);
       assert.deepEqual(refreshed.groups[0].files.map(({ name }) => name), ordinary);
       assert.deepEqual(await readFile(join(folder, sidecars[0])), sidecar);
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('cleanup Finder location is resolved from the owning local index and rejects paths outside the folder', async () => {
+  await withService(async ({ root, service }) => {
+    const folder = join(root, '清理目录');
+    await mkdir(folder);
+    const path = join(folder, '照片 1.jpg');
+    const outside = join(root, 'outside.jpg');
+    await writeFile(path, 'photo');
+    await writeFile(outside, 'other photo');
+    for (const id of ['owner', 'other']) {
+      service.mutateGraph((graph) => graph.addNode({ id, type: 'folder', name: id }));
+      service.setNodeConfig(id, { root: id === 'owner' ? folder : root });
+    }
+    try {
+      const [file] = await service.scanNode('owner');
+      assert.equal(await service.resolveCleanupFileLocation('owner', file.id), path);
+      await assert.rejects(service.resolveCleanupFileLocation('other', file.id), /文件清单记录已失效/);
+      await rm(path);
+      await symlink(outside, path);
+      await assert.rejects(service.resolveCleanupFileLocation('owner', file.id), /不可访问/);
     } finally {
       service.closeNodeIndexes();
     }
@@ -827,6 +852,230 @@ test('file indexing does not run CLIP; explicit analysis persists embeddings and
   });
 });
 
+test('starting pending media runs both types once and skips files already analyzed', async () => {
+  await withService(async ({ root, repository }) => {
+    const folder = join(await realpath(root), 'card-media');
+    await mkdir(folder);
+    for (const name of ['existing.jpg', 'pending.jpg', 'pending.mp4']) await writeFile(join(folder, name), name);
+    const calls = [];
+    let releaseImage;
+    const imageGate = new Promise((resolve) => { releaseImage = resolve; });
+    const service = new CalculateService(repository, {
+      clipAnalyzer: async (paths) => {
+        calls.push(...paths);
+        if (paths.some((path) => path.endsWith('pending.jpg'))) await imageGate;
+        return paths.map((path) => path.endsWith('.jpg')
+          ? { type: 'image', embedding: { model: 'clip-test', vector: [1, 0] } }
+          : { type: 'video', embedding: { model: 'clip-test' }, keyframes: [{ embedding: { vector: [0, 1] } }] });
+      },
+    });
+    try {
+      service.mutateGraph((graph) => graph.addNode({ id: 'media', type: 'folder', name: 'Media' }));
+      service.setNodeConfig('media', { root: folder });
+      const database = await service.updateNodeDatabase('media');
+      await service.saveAndPersistMediaAnalysis({
+        fileId: database.files.find(({ name }) => name === 'existing.jpg').id,
+        analysis: { type: 'image', embedding: { model: 'clip-test', vector: [1, 0] } },
+      });
+      const results = await Promise.all([service.startPendingMediaAnalysis('media'), service.startPendingMediaAnalysis('media')]);
+      assert.deepEqual(results, [{ started: ['image', 'video'] }, { started: ['image', 'video'] }]);
+      assert.equal(service.getMediaAnalysisStatus('media', 'video'), null);
+      releaseImage();
+      for (let i = 0; i < 100 && service.getMediaAnalysisStatus('media', 'video')?.state !== 'completed'; i++) await delay(10);
+      assert.equal(service.getMediaAnalysisStatus('media', 'video')?.succeeded, 1);
+      assert.deepEqual(calls, [join(folder, 'pending.jpg'), join(folder, 'pending.mp4')]);
+      assert.equal(service.getNodeDatabase('media').indexStats.analyzedFiles, 3);
+      assert.deepEqual(await service.startPendingMediaAnalysis('media'), { started: [] });
+    } finally {
+      releaseImage();
+      await service.waitForMediaAnalysis('media', 'image');
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('CLIP analysis excludes confirmed AppleDouble files from new and old catalogs', async () => {
+  await withService(async ({ root, repository, service }) => {
+    const folder = join(root, 'media-sidecars');
+    await mkdir(folder);
+    const sidecar = Buffer.alloc(42);
+    sidecar.writeUInt32BE(0x00051607, 0);
+    sidecar.writeUInt32BE(0x00020000, 4);
+    sidecar.writeUInt16BE(1, 24);
+    sidecar.writeUInt32BE(9, 26);
+    sidecar.writeUInt32BE(38, 30);
+    sidecar.writeUInt32BE(4, 34);
+    const existing = '._known.jpg';
+    const legacy = '._legacy.mov';
+    const picture = '._real.png';
+    await Promise.all([
+      writeFile(join(folder, existing), sidecar),
+      writeFile(join(folder, legacy), sidecar),
+      writeFile(join(folder, picture), Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4xQAAAAASUVORK5CYII=', 'base64')),
+    ]);
+    service.mutateGraph((graph) => graph.addNode({ id: 'media', type: 'folder', name: 'Media' }));
+    service.setNodeConfig('media', { root: folder });
+    const scanned = await service.scanNode('media');
+    assert.equal(scanned.find(({ name }) => name === existing).mediaType, null);
+    assert.equal(scanned.find(({ name }) => name === legacy).mediaType, null);
+    assert.equal(scanned.find(({ name }) => name === picture).mediaType, 'image');
+    assert.equal(service.getNodeDatabase('media').indexStats.mediaFiles, 1);
+    service.closeNodeIndexes();
+
+    const index = await CalculateRepository.open(join(folder, '.cubby', 'node.sqlite'));
+    try {
+      index.upsertFiles('media', scanned.map((file) => {
+        if (file.name === existing) return { ...file, mediaType: 'image' };
+        if (file.name === legacy) return { ...file, mediaType: 'video', metadata: {} };
+        return { ...file, metadata: {} };
+      }), 'legacy');
+      index.upsertMedia({
+        fileId: scanned.find(({ name }) => name === existing).id,
+        type: 'image', modelId: 'test-clip', frames: [{ vector: [1, 0, 0] }],
+      });
+    } finally {
+      index.close();
+    }
+    const oldFailure = (path) => ({ path, id: scanned.find(({ name }) => name === path).id, message: 'CLIP 分析失败' });
+    const oldStatus = (mediaType, paths) => repository.setStateMeta(`media-analysis:media:${mediaType}`, JSON.stringify({
+      state: 'completed', phase: null, current: null, total: paths.length, succeeded: 0, failures: paths.map(oldFailure),
+    }));
+    oldStatus('image', [existing, picture]);
+    oldStatus('video', [legacy]);
+
+    const analyzed = [];
+    const restarted = new CalculateService(repository, {
+      clipAnalyzer: async (paths) => {
+        analyzed.push(...paths);
+        return paths.map(() => ({ type: 'image', embedding: { model: 'chinese-clip-vit-b16-int8', vector: [1, 0, 0] } }));
+      },
+    });
+    try {
+      const panel = await restarted.getNodeContentIndex('media', [existing, legacy, picture]);
+      assert.equal(panel.files[0].analysisEligible, false);
+      assert.equal(panel.files[0].index.clipVectors, 0);
+      assert.equal(restarted.getMediaAnalysisStatus('media', 'image').total, 1);
+      assert.deepEqual(restarted.getMediaAnalysisStatus('media', 'image').failures, [oldFailure(picture)]);
+
+      assert.equal((await restarted.startMediaAnalysis('media', { mediaType: 'video', retry: true })).total, 0);
+      assert.deepEqual((await restarted.waitForMediaAnalysis('media', 'video')).failures, []);
+      assert.equal((await restarted.startMediaAnalysis('media', { mediaType: 'image', retry: true })).total, 1);
+      assert.equal((await restarted.waitForMediaAnalysis('media', 'image')).succeeded, 1);
+      assert.deepEqual(analyzed, [join(folder, picture)]);
+      const updated = await restarted.getNodeContentIndex('media', [existing, legacy, picture]);
+      assert.deepEqual(updated.pendingMediaTypes, []);
+      assert.equal(updated.summary.files, 3);
+      assert.equal(updated.summary.mediaFiles, 1);
+      assert.equal(updated.indexStats.analyzedFiles, 1);
+      assert.equal(updated.indexStats.mediaFiles, 1);
+      assert.equal(updated.files[1].analysisEligible, false);
+    } finally {
+      restarted.closeNodeIndexes();
+    }
+  });
+});
+
+test('a cached folder index writes back only when complete and can retry without repeating analysis', async () => {
+  await withService(async ({ root, repository, service }) => {
+    const folder = join(root, 'cached-media');
+    const cacheRoot = join(root, 'index-cache');
+    await mkdir(folder);
+    await mkdir(cacheRoot);
+    await writeFile(join(folder, 'first.jpg'), 'first photo');
+    await writeFile(join(folder, 'second.jpg'), 'second photo');
+    service.mutateGraph((graph) => graph.addNode({ id: 'cached', type: 'folder', name: 'Cached' }));
+    service.setNodeConfig('cached', { root: folder });
+    await service.updateNodeDatabase('cached');
+    service.closeNodeIndexes();
+    const directory = join(folder, '.cubby');
+    const destination = join(directory, 'node.sqlite');
+    const cache = join(cacheRoot, `folder-${createHash('sha256').update(folder).digest('hex')}.sqlite`);
+    await rename(destination, cache);
+    await rm(directory, { recursive: true });
+    const outside = join(root, 'unrelated');
+    await mkdir(outside);
+    await symlink(outside, directory);
+
+    let allowSecond = false;
+    let calls = 0;
+    const restarted = new CalculateService(repository, {
+      nodeIndexCacheRoot: cacheRoot,
+      clipAnalyzer: async (paths) => {
+        calls++;
+        if (!allowSecond && paths.includes(join(folder, 'second.jpg'))) throw new Error('second unavailable');
+        return paths.map(() => ({ type: 'image', embedding: { model: 'test-clip', vector: [1, 0] } }));
+      },
+    });
+    try {
+      await restarted.startMediaAnalysis('cached', { mediaType: 'image' });
+      assert.equal((await restarted.waitForMediaAnalysis('cached', 'image')).succeeded, 1);
+      const partial = await restarted.publishNodeIndex('cached');
+      assert.equal(partial.cloudSyncReadiness, 'media');
+      assert.equal(restarted.listBackgroundTasks().tasks.some(({ type }) => type === 'publish'), false);
+      await assert.rejects(readFile(destination), { code: 'ENOENT' });
+
+      allowSecond = true;
+      await restarted.startMediaAnalysis('cached', { mediaType: 'image', retry: true });
+      assert.equal((await restarted.waitForMediaAnalysis('cached', 'image')).succeeded, 1);
+      const failed = await restarted.getNodeContentIndex('cached', []);
+      assert.equal(failed.cloudSync, 'error');
+      assert.equal(failed.indexStats.analyzedFiles, 2);
+      await assert.rejects(readFile(join(outside, 'node.sqlite')), { code: 'ENOENT' });
+
+      const beforeRetry = calls;
+      await rm(directory);
+      await mkdir(directory);
+      const foreign = await CalculateRepository.open(destination);
+      foreign.setStateMeta('node_id', 'another-node');
+      foreign.close();
+      assert.equal((await restarted.publishNodeIndex('cached')).cloudSyncError.code, 'LOCAL_INDEX_TARGET_CHANGED');
+      assert.equal(CalculateRepository.readStoredNodeId(destination), 'another-node');
+      await rm(directory, { recursive: true });
+      const writtenBack = await restarted.publishNodeIndex('cached');
+      assert.equal(writtenBack.cloudSync, null, JSON.stringify(writtenBack.cloudSyncError));
+      assert.equal(calls, beforeRetry);
+      assert.equal(CalculateRepository.readIndexedFileStats(destination, 'cached').analyzedFiles, 2);
+
+      const fileId = restarted.getNodeDatabase('cached').files[0].id;
+      await restarted.saveAndPersistMediaAnalysis({
+        fileId, type: 'image', modelId: 'test-clip', frames: [{ vector: [0, 1] }],
+        tags: [{ name: '照片', score: 0.9 }],
+      });
+      const written = await CalculateRepository.open(destination);
+      try {
+        assert.deepEqual(written.getNodeComputeIndex('cached').files[fileId].tags.map(({ name }) => name), ['照片']);
+      } finally {
+        written.close();
+      }
+    } finally {
+      restarted.closeNodeIndexes();
+    }
+    // Existing complete caches from before writeback was introduced have no publish marker.
+    await rm(directory, { recursive: true });
+    repository.setStateMeta(`local-index:${cache}`, '');
+    let automaticAnalyses = 0;
+    const scheduled = new CalculateService(repository, {
+      nodeIndexCacheRoot: cacheRoot, automaticScheduling: true,
+      clipAnalyzer: async () => { automaticAnalyses++; throw new Error('saved analysis should be reused'); },
+    });
+    try {
+      scheduled.startAutomaticInventory();
+      for (let attempt = 0; attempt < 240 && repository.getStateMeta(`local-index:${cache}`) !== 'completed'; attempt++) {
+        await delay(25);
+      }
+      assert.equal(repository.getStateMeta(`local-index:${cache}`), 'completed');
+      assert.equal(automaticAnalyses, 0);
+      assert.equal(CalculateRepository.readIndexedFileStats(destination, 'cached').analyzedFiles, 2);
+    } finally {
+      const scans = [...scheduled.directoryRuns.values()].map(({ done }) => done);
+      scheduled.stopDirectoryDiscoveries();
+      await Promise.allSettled(scans);
+      scheduled.closeNodeIndexes();
+    }
+  });
+});
+
 test('folder node owns its database and reuses it after reconnect', async () => {
   await withService(async ({ root, repository, service }) => {
     const folderRoot = join(root, 'portable-drive');
@@ -1266,7 +1515,88 @@ test('ready directories reach media analysis while a sibling and another root ar
   });
 });
 
-test('a cloud database restore uses the slot of its automatic inventory task', async () => {
+test('automatic cloud inventory advances one directory at a time while all five regular slots are occupied', async () => {
+  await withService(async ({ root, repository, service: setup }) => {
+    const paths = ['/cloud-a', '/cloud-b', '/cloud-c'];
+    repository.createBaiduConnection({
+      id: 'auth', name: 'Cloud', config: { token: { access_token: 'test', authorized_paths: paths } },
+    });
+    let releaseLocal, releaseCloud;
+    const localGate = new Promise((resolve) => { releaseLocal = resolve; });
+    const cloudGate = new Promise((resolve) => { releaseCloud = resolve; });
+    const active = () => repository.listBackgroundTasks(true);
+    const requests = [];
+    const service = new CalculateService(repository, {
+      automaticScheduling: true,
+      clipAnalyzer: null,
+      nodeIndexCacheRoot: join(root, 'cloud-cache'),
+      registry: { create(definition, dependencies) {
+        const node = setup.registry.create(definition, dependencies);
+        if (definition.type === 'folder') {
+          const list = node.list.bind(node);
+          node.list = async (...args) => { await localGate; return list(...args); };
+        }
+        return node;
+      } },
+      baiduProviderFactory: ({ rootPath }) => ({
+        status: async () => ({ state: 'authorized', root: rootPath }),
+        list: async (path) => {
+          requests.push(path);
+          assert.equal(active().filter(({ type }) => type === 'inventory').length, 5);
+          assert.equal(active().filter(({ type }) => type === 'cloud_inventory').length, 1);
+          if (path === paths[0]) await cloudGate;
+          if (path === paths[1]) throw new Error('目录暂不可读');
+          return { dir: path, root: rootPath, hasMore: false, list: path === paths[0]
+            ? [{ path: `${path}/child`, server_filename: 'child', isdir: 1 }] : [] };
+        },
+        stat: async () => { throw Object.assign(new Error('不存在'), { code: 'BAIDU_NOT_FOUND' }); },
+      }),
+    });
+    const until = async (predicate) => {
+      for (let i = 0; i < 160; i++) {
+        if (predicate()) return;
+        await delay(15);
+      }
+      assert.fail('cloud queue did not reach the expected state');
+    };
+    try {
+      for (let i = 0; i < 5; i++) {
+        const folder = join(root, `local-${i}`);
+        await mkdir(folder);
+        service.mutateGraph((graph) => graph.addNode({ id: `local-${i}`, type: 'folder', name: `Local ${i}` }));
+        service.setNodeConfig(`local-${i}`, { root: await realpath(folder) });
+      }
+      service.startAutomaticInventory();
+      await until(() => active().length === 5);
+      for (const path of paths) {
+        const id = path.slice(1);
+        service.mutateGraph((graph) => graph.addNode({ id, type: 'baidu', name: id }));
+        service.setNodeConfig(id, { connectionId: 'auth', rootPath: path });
+        service.refreshDirectoryDiscovery(id);
+      }
+      await until(() => requests.length === 1);
+      assert.deepEqual(requests, [paths[0]]);
+      assert.equal(active().length, 6);
+      releaseCloud();
+      await until(() => repository.listBackgroundTasks().filter(({ type, state }) => type === 'cloud_inventory'
+        && ['failed', 'completed'].includes(state)).length === 4);
+      assert.deepEqual(requests, [...paths, `${paths[0]}/child`]);
+      assert.equal(service.directoryTopologies()['cloud-a'].entries[0].indexStats.files, 0);
+      assert.equal(service.directoryTopologies()['cloud-b'].state, 'error');
+      assert.equal(service.directoryTopologies()['cloud-c'].state, 'ready');
+      assert.equal(active().length, 5);
+    } finally {
+      const scans = [...service.directoryRuns.values()].map(({ done }) => done);
+      releaseCloud();
+      releaseLocal();
+      await Promise.allSettled(scans);
+      service.stopDirectoryDiscoveries();
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('a cloud database restore stays within its automatic inventory task', async () => {
   await withService(async ({ root, repository }) => {
     let release;
     let restoring = false;

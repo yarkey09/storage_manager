@@ -835,6 +835,34 @@ code {
 .flow-node-task[data-tone="partial"] { background: #9a441e; color: #fff; }
 .flow-node-task[data-tone="completed"] { background: #176944; color: #fff; }
 
+.flow-node .flow-node-task-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+
+.flow-node .flow-node-task-start {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 1px solid #9c7724;
+  border-radius: 4px;
+  background: #fff6d9;
+  color: #4a2c00;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.flow-node-task-start:hover:not(:disabled) { background: #ffe299; }
+.flow-node-task-start:focus-visible { outline: 2px solid #1554ad; outline-offset: 2px; }
+
 .flow-node.is-directory .flow-node-metrics {
   padding-top: 6px;
 }
@@ -2057,7 +2085,7 @@ code {
 
 .duplicate-file {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) 120px 76px;
+  grid-template-columns: 48px minmax(0, 1.45fr) minmax(0, 1fr) 84px 56px;
   gap: 12px;
   align-items: center;
   flex: 1;
@@ -2073,6 +2101,11 @@ code {
 .duplicate-file:hover {
   background: rgb(255 255 255 / 55%);
 }
+
+.duplicate-columns .duplicate-file { min-height: 28px; color: var(--muted); font-size: 10px; cursor: default; }
+.duplicate-columns .duplicate-file:hover { background: transparent; }
+.duplicate-column-file { grid-column: span 2; }
+.duplicate-file-source { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 
 .duplicate-file:focus-visible {
   outline-offset: -2px;
@@ -2139,7 +2172,9 @@ code {
   background: var(--surface);
 }
 
-.duplicate-group.is-expanded .duplicate-file-row > .cleanup-delete-control { align-self: end; }
+.duplicate-group.is-expanded .duplicate-file-row > .cleanup-row-actions { align-self: end; }
+.duplicate-group.is-expanded .duplicate-file-source { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
+.duplicate-group.is-expanded .duplicate-file-source small { color: var(--muted); }
 
 .duplicate-group.is-expanded .duplicate-file {
   display: grid;
@@ -2830,10 +2865,10 @@ code {
   }
 
   .duplicate-file {
-    grid-template-columns: 42px minmax(0, 1fr) auto;
+    grid-template-columns: 42px minmax(0, 1.45fr) minmax(0, 1fr) auto;
   }
 
-  .duplicate-file time {
+  .duplicate-file time, .duplicate-column-date {
     display: none;
   }
 

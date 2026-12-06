@@ -190,6 +190,7 @@ export interface CleanupDeleteTarget {
   path: string;
   deleteVersion: string;
   deleteUnavailable: string | null;
+  canReveal: boolean;
 }
 
 export interface CleanupFile extends CatalogFile, CleanupDeleteTarget {
@@ -324,7 +325,7 @@ export interface DuplicateGroup {
   totalFiles: number;
   offset: number;
   cleanupUnavailable: string | null;
-  files: (CleanupDeleteTarget & Pick<FileEntry, 'modifiedAt' | 'mediaType' | 'indexedAt'> & { nodeName: string | null })[];
+  files: (CleanupDeleteTarget & Pick<FileEntry, 'modifiedAt' | 'mediaType' | 'indexedAt'> & { nodeName: string | null; nodePath: string | null })[];
 }
 
 export interface DuplicateCleanupResult {

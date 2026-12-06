@@ -410,6 +410,10 @@ async function handleNodes(req, res, url) {
   }
   if (operation === 'media-analysis' && req.method === 'POST') {
     const options = await readJson(req);
+    if (options?.pending === true) {
+      sendJson(res, 202, await service.startPendingMediaAnalysis(nodeId));
+      return;
+    }
     if (options?.downloadPhotosOriginal === true && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
       throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
     }
@@ -503,6 +507,17 @@ async function handleDomain(req, res, url) {
       offset: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0))),
     };
     sendJson(res, 200, await (req.method === 'POST' ? service.refreshCleanup(options) : service.cachedCleanup(options)));
+    return;
+  }
+  if (url.pathname === '/api/cleanup/reveal-file' && req.method === 'POST') {
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    const { nodeId, fileId } = await readJson(req) || {};
+    if (typeof nodeId !== 'string' || !nodeId || typeof fileId !== 'string' || !/^[a-f0-9]{64}$/.test(fileId)) {
+      throw new HttpError('文件记录无效', 400, 'INVALID_CLEANUP_FILE');
+    }
+    sendJson(res, 200, await service.revealCleanupFile(nodeId, fileId));
     return;
   }
   if (url.pathname === '/api/cleanup/delete-file' && req.method === 'POST') {
