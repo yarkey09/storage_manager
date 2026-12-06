@@ -1,7 +1,7 @@
 import { GRAPH_ERROR_CODES, graphError } from '../core/errors.js';
 
 export const NODE_ROLES = Object.freeze(['source', 'sink', 'both']);
-export const DEFAULT_NODE_TYPES = Object.freeze(['folder', 'baidu']);
+export const DEFAULT_NODE_TYPES = Object.freeze(['folder', 'baidu', 'photos']);
 export const DEFAULT_EDGE_POLICY = Object.freeze({
   mode: 'append',
   duplicate: 'skip',
@@ -48,7 +48,7 @@ function normalizeNode(input, allowedTypes) {
   const nodeId = id(input?.id, '节点 ID', GRAPH_ERROR_CODES.INVALID_NODE);
   const type = text(input?.type, '节点类型', GRAPH_ERROR_CODES.INVALID_NODE);
   const name = text(input?.name, '节点名称', GRAPH_ERROR_CODES.INVALID_NODE);
-  const role = input?.role || 'both';
+  const role = input?.role || (type === 'photos' ? 'source' : 'both');
   if (!allowedTypes.has(type)) {
     throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, `不支持的节点类型：${type}`, {
       nodeId,
@@ -62,6 +62,9 @@ function normalizeNode(input, allowedTypes) {
       role,
       allowedRoles: NODE_ROLES,
     });
+  }
+  if (type === 'photos' && role !== 'source') {
+    throw graphError(GRAPH_ERROR_CODES.INVALID_NODE, '系统图库是只读节点，只能作为来源');
   }
   return {
     id: nodeId,

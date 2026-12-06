@@ -7,9 +7,11 @@ export { BaiduNode, createBaiduNode } from './baidu/index.js';
 import { IoNodeRegistry } from './core/registry.js';
 import { createFolderNode } from './folder/index.js';
 import { createBaiduNode } from './baidu/index.js';
+import { createSystemPhotosNode } from './photos/index.js';
 
 export function createDefaultRegistry() {
   return new IoNodeRegistry()
     .register('folder', createFolderNode)
-    .register('baidu', createBaiduNode);
+    .register('baidu', createBaiduNode)
+    .register('photos', createSystemPhotosNode);
 }

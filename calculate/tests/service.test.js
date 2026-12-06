@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import test from 'node:test';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { CalculateRepository, CalculateService } from '../index.js';
 
 async function withService(run) {
@@ -81,10 +82,297 @@ test('node scan inventories files and builds cross-node duplicate groups', async
     const files = service.listFiles({ kind: 'file' });
     assert.equal(files.length, 3);
     assert.equal(files.find((file) => file.name === 'same.jpg').mediaType, 'image');
-    const groups = service.listDuplicates();
+    const { groups, checkedCount } = service.listDuplicates();
+    assert.equal(checkedCount, 3);
     assert.equal(groups.length, 1);
     assert.deepEqual(groups[0].files.map((file) => file.nodeId), ['first', 'second']);
     assert.equal(groups[0].algorithm, 'sha256');
+    const refreshed = service.refreshDuplicates();
+    assert.equal(service.refreshDuplicates(), refreshed);
+    assert.equal(service.listBackgroundTasks().tasks[0].state, 'running');
+    assert.deepEqual(await refreshed, { groups, checkedCount });
+    const task = service.listBackgroundTasks().tasks.find(({ type }) => type === 'duplicates');
+    assert.equal(task.state, 'completed');
+    assert.deepEqual(task.progress, { done: 3, total: 3, unit: '文件' });
+  });
+});
+
+test('duplicate checks compare only the selected node and keep that scope in paged results', async () => {
+  await withService(async ({ repository, service }) => {
+    for (const [id, name] of [['a', '主库'], ['b', '备份库'], ['empty', '未建清单']]) {
+      service.mutateGraph((graph) => graph.addNode({ id, name, type: 'folder' }));
+    }
+    for (const [id, count] of [['a', 6], ['b', 1]]) {
+      repository.upsertFiles(id, Array.from({ length: count }, (_, index) => {
+        const name = `${id}-${index}.txt`;
+        return { id: name, name, path: name, kind: 'file', size: 10, md5: 'same-content' };
+      }), 'fixture', { catalogScope: 'direct' });
+    }
+    assert.deepEqual(new Set((await service.duplicateNodes()).map(({ id }) => id)), new Set(['a', 'b']));
+    assert.equal(service.duplicateResultsPage(), null);
+    assert.equal(service.listBackgroundTasks().tasks.length, 0);
+    assert.throws(() => service.refreshDuplicates('empty'), /文件清单不可用/);
+
+    const checking = service.refreshDuplicates('a');
+    assert.throws(() => service.refreshDuplicates('b'), /正在检查另一个范围/);
+    await checking;
+    const page = service.duplicateResultsPage(null, 0, 'a');
+    assert.equal(page.nodeId, 'a');
+    assert.equal(page.checkedCount, 6);
+    assert.equal(page.totalGroups, 1);
+    assert.equal(page.groups[0].totalFiles, 6);
+    assert.equal(service.duplicateGroupPage(page.snapshotId, page.groups[0].id, 5).files[0].name, 'a-5.txt');
+    assert.ok(service.listBackgroundTasks().tasks.some(({ type, nodeId }) => type === 'duplicates' && nodeId === 'a'));
+
+    await service.refreshDuplicates('b');
+    assert.equal(service.duplicateResultsPage(null, 0, 'b').totalGroups, 0);
+    await service.refreshDuplicates();
+    assert.equal(service.duplicateResultsPage().nodeId, null);
+    assert.equal(service.duplicateResultsPage().groups[0].totalFiles, 7);
+    assert.equal(service.duplicateResultsPage(page.snapshotId).totalFiles, 6);
+    await service.refreshDuplicates('a');
+    assert.equal(service.duplicateResultsPage(page.snapshotId), null);
+  });
+});
+
+test('duplicate progress counts only fingerprinted files and exposes partial progress', async () => {
+  await withService(async ({ repository, service }) => {
+    const nodeId = 'progress-fixture';
+    service.mutateGraph((graph) => graph.addNode({ id: nodeId, name: '进度测试', type: 'folder' }));
+    repository.upsertFiles(nodeId, Array.from({ length: 1202 }, (_, index) => {
+      const path = `file-${String(index).padStart(4, '0')}`;
+      return { id: path, name: path, path, kind: 'file', size: 5, md5: index < 1200 ? `${index}` : null };
+    }), 'fixture', { catalogScope: 'direct' });
+    const states = [];
+    const check = service.refreshDuplicates(nodeId);
+    for (let iteration = 0; iteration < 30; iteration += 1) {
+      const status = service.duplicateProgress();
+      if (!status) break;
+      states.push(status);
+      await nextTurn();
+    }
+    assert.equal((await check).checkedCount, 1200);
+    assert.equal(states[0].phase, '统计可检查文件');
+    assert.ok(states.some(({ phase, progress }) => phase === '比对文件指纹'
+      && progress.done > 0 && progress.done < 1200 && progress.total === 1200));
+    assert.ok(states.some(({ phase, progress }) => phase === '整理重复组' && progress.done === 1200 && progress.total === 1200));
+    assert.equal(service.duplicateProgress(), null);
+    assert.deepEqual(service.listBackgroundTasks().tasks[0].progress, { done: 1200, total: 1200, unit: '文件' });
+  });
+});
+
+test('duplicate result pages bound both group count and large groups without running a new check', async () => {
+  await withService(async ({ repository, service }) => {
+    service.mutateGraph((graph) => graph.addNode({ id: 'archive', name: '档案库', type: 'folder' }));
+    const files = Array.from({ length: 535 }, (_, index) => {
+      const name = `copy-${String(index).padStart(3, '0')}.jpg`;
+      return { id: name, name, path: name, kind: 'file', size: 7, md5: index < 513 ? 'shared' : `pair-${Math.floor((index - 513) / 2)}` };
+    });
+    files.push(...['tail-a', 'tail-b'].map((name) => ({ id: name, name, path: name, kind: 'file', size: 7, md5: 'tail' })));
+    repository.upsertFiles('archive', files, 'fixture');
+    assert.equal(service.duplicateResultsPage(), null);
+    await service.refreshDuplicates();
+    const first = service.duplicateResultsPage();
+    assert.equal(first.totalGroups, 13);
+    assert.equal(first.totalFiles, 537);
+    assert.equal(first.reclaimable, (537 - 13) * 7);
+    assert.equal(first.groups.length, 12);
+    assert.equal(first.groups[0].totalFiles, 513);
+    assert.equal(first.groups[0].files.length, 5);
+    assert.ok(first.groups[0].files.every(({ nodeName }) => nodeName === '档案库'));
+    const last = service.duplicateGroupPage(first.snapshotId, first.groups[0].id, 510);
+    assert.deepEqual(last.files.map(({ name }) => name), ['copy-510.jpg', 'copy-511.jpg', 'copy-512.jpg']);
+    const next = service.duplicateResultsPage(first.snapshotId, 12);
+    assert.equal(next.groups.length, 1);
+    assert.equal(next.offset, 12);
+    assert.equal(service.listBackgroundTasks().tasks.length, 1);
+    await service.refreshDuplicates();
+    assert.equal(service.duplicateResultsPage(first.snapshotId), null);
+  });
+});
+
+test('duplicate media filters page the saved groups and keep mixed groups intact', async () => {
+  await withService(async ({ repository, service }) => {
+    service.mutateGraph((graph) => graph.addNode({ id: 'archive', name: '档案库', type: 'folder' }));
+    const entries = [];
+    const add = (id, md5, mediaType) => entries.push({ id, name: id, path: id, kind: 'file', size: 10, md5, mediaType });
+    for (let index = 0; index < 13; index += 1) {
+      const name = `clip-${String(index).padStart(2, '0')}`;
+      for (const suffix of ['a', 'b']) add(`${name}-${suffix}.mp4`, name, 'video');
+    }
+    add('picture.jpg', 'mixed', 'image');
+    add('picture.txt', 'mixed', null);
+    repository.upsertFiles('archive', entries, 'fixture', { catalogScope: 'direct' });
+    await service.refreshDuplicates();
+    const all = service.duplicateResultsPage();
+    assert.equal(all.totalGroups, 14);
+    const videos = service.duplicateResultsPage(null, 0, null, 'video');
+    assert.equal(videos.snapshotId, all.snapshotId);
+    assert.equal(videos.totalGroups, 13);
+    assert.equal(videos.totalFiles, 26);
+    assert.equal(videos.reclaimable, 130);
+    assert.equal(videos.groups.length, 12);
+    const tail = service.duplicateResultsPage(videos.snapshotId, 12, null, 'video');
+    assert.deepEqual(tail.groups[0].files.map(({ name }) => name), ['clip-12-a.mp4', 'clip-12-b.mp4']);
+    const images = service.duplicateResultsPage(null, 0, null, 'image');
+    const other = service.duplicateResultsPage(null, 0, null, 'other');
+    assert.deepEqual(images.groups, other.groups);
+    assert.deepEqual(images.groups[0].files.map(({ name }) => name), ['picture.jpg', 'picture.txt']);
+    assert.equal(service.listBackgroundTasks().tasks.length, 1);
+  });
+});
+
+async function duplicateCleanupFixture(root, service, count = 8) {
+  const folder = join(root, 'copies');
+  await mkdir(folder);
+  const names = Array.from({ length: count }, (_, index) => `${index}.txt`);
+  await Promise.all(names.map((name) => writeFile(join(folder, name), 'same contents')));
+  service.mutateGraph((graph) => graph.addNode({ id: 'copies', name: '临时副本', type: 'folder' }));
+  service.setNodeConfig('copies', { root: folder });
+  await service.scanNode('copies');
+  await service.refreshDuplicates();
+  const page = service.duplicateResultsPage();
+  return {
+    folder, names,
+    request: { snapshotId: page.snapshotId, groupId: page.groups[0].id, baseId: page.groups[0].files[0].id, copyCount: count - 1 },
+  };
+}
+
+test('duplicate cleanup deletes every copy across pages and removes it from the file index', async () => {
+  await withService(async ({ root, service }) => {
+    const { folder, names, request } = await duplicateCleanupFixture(root, service);
+    await assert.rejects(service.keepDuplicateBase({ ...request, copyCount: 4 }), { code: 'DUPLICATE_CLEANUP_CONFLICT' });
+    const result = await service.keepDuplicateBase(request);
+    assert.equal(result.deletedCount, 7);
+    assert.equal(result.remainingCount, 0);
+    assert.equal(result.stopped, null);
+    assert.equal(result.page.totalGroups, 0);
+    assert.equal(result.page.checkedCount, 1);
+    assert.equal(await readFile(join(folder, names[0]), 'utf8'), 'same contents');
+    for (const name of names.slice(1)) await assert.rejects(readFile(join(folder, name)), { code: 'ENOENT' });
+    assert.deepEqual(service.getNodeDatabase('copies').files.map(({ name }) => name), [names[0]]);
+    await assert.rejects(service.keepDuplicateBase(request), { code: 'DUPLICATE_CLEANUP_CONFLICT' });
+  });
+});
+
+test('single cleanup can delete the displayed baseline and updates all cached scopes without scanning', async () => {
+  await withService(async ({ root, service }) => {
+    const { folder, names } = await duplicateCleanupFixture(root, service, 3);
+    await service.refreshDuplicates('copies');
+    const page = service.duplicateResultsPage(null, 0, 'copies', 'other');
+    const group = page.groups[0];
+    const file = group.files[0];
+    const tasks = service.listBackgroundTasks().tasks.length;
+    const request = { nodeId: file.nodeId, fileId: file.id, version: file.deleteVersion, snapshotId: page.snapshotId, groupId: group.id };
+    assert.deepEqual(await service.deleteCleanupFile(request), { warning: null });
+    await assert.rejects(readFile(join(folder, file.path)), { code: 'ENOENT' });
+    for (const name of names.filter((name) => name !== file.name)) {
+      assert.equal(await readFile(join(folder, name), 'utf8'), 'same contents');
+    }
+    assert.equal(service.duplicateResultsPage(page.snapshotId), null);
+    assert.equal(service.duplicateResultsPage(null, 0, 'copies', 'other').totalFiles, 2);
+    assert.equal(service.duplicateResultsPage().totalFiles, 2);
+    assert.equal(service.listBackgroundTasks().tasks.length, tasks);
+    service.closeNodeIndexes();
+  });
+});
+
+test('single cleanup rejects a replaced file and deletes only the selected candidate from the cached listing', async () => {
+  await withService(async ({ root, service }) => {
+    const { folder } = await duplicateCleanupFixture(root, service, 3);
+    const query = { category: 'large', nodeId: 'copies', offset: 0, limit: 40, minBytes: 1, refresh: false };
+    const { files: [changed, selected, neighbor] } = await service.browseCleanup(query);
+    const request = (file) => ({ nodeId: file.nodeId, fileId: file.id, version: file.deleteVersion });
+    await rm(join(folder, changed.path));
+    await symlink(join(folder, neighbor.path), join(folder, changed.path));
+    await assert.rejects(service.deleteCleanupFile(request(changed)), /文件或目录已改变/);
+    assert.equal(await readFile(join(folder, neighbor.path), 'utf8'), 'same contents');
+    await assert.rejects(service.deleteCleanupFile({ ...request(selected), version: '0'.repeat(64) }), /文件记录已改变/);
+    assert.deepEqual(await service.deleteCleanupFile(request(selected)), { warning: null });
+    await assert.rejects(readFile(join(folder, selected.path)), { code: 'ENOENT' });
+    assert.equal((await service.browseCleanup(query)).total, 2);
+    assert.equal(service.duplicateResultsPage().totalFiles, 2);
+    service.closeNodeIndexes();
+  });
+});
+
+test('duplicate cache survives reopen and cleanup updates both the node and global results', async () => {
+  await withService(async ({ root, database, service }) => {
+    const { folder, names, request: globalRequest } = await duplicateCleanupFixture(root, service);
+    await service.refreshDuplicates('copies');
+    const first = service.duplicateResultsPage(null, 0, 'copies');
+    service.closeNodeIndexes();
+    const reopened = await CalculateRepository.open(database);
+    const restored = new CalculateService(reopened);
+    try {
+      assert.deepEqual(restored.duplicateResultsPage(null, 0, 'copies'), first);
+      assert.equal(restored.duplicateResultsPage().snapshotId, globalRequest.snapshotId);
+      assert.equal(restored.duplicateGroupPage(first.snapshotId, first.groups[0].id, 5).files.length, 3);
+      assert.equal(restored.listBackgroundTasks().tasks.filter(({ type }) => type === 'duplicates').length, 2);
+
+      const outcome = await restored.keepDuplicateBase({ ...globalRequest, snapshotId: first.snapshotId });
+      assert.equal(outcome.deletedCount, 7);
+      assert.equal(outcome.page.totalGroups, 0);
+      assert.equal(outcome.page.checkedAt, first.checkedAt);
+      assert.equal(restored.duplicateResultsPage().totalGroups, 0);
+      assert.equal(restored.duplicateResultsPage(globalRequest.snapshotId), null);
+      assert.equal(await readFile(join(folder, names[0]), 'utf8'), 'same contents');
+    } finally {
+      restored.closeNodeIndexes();
+      reopened.close();
+    }
+  });
+});
+
+test('a missing baseline prevents deletion and changed copies stop cleanup with accurate counts', async () => {
+  await withService(async ({ root, service }) => {
+    const { folder, names, request } = await duplicateCleanupFixture(root, service, 4);
+    await rm(join(folder, names[0]));
+    await assert.rejects(service.keepDuplicateBase(request), /无法确认基准文件.*未删除任何文件/);
+    for (const name of names.slice(1)) assert.equal(await readFile(join(folder, name), 'utf8'), 'same contents');
+    await writeFile(join(folder, names[0]), 'same contents');
+    await writeFile(join(folder, names[2]), 'new! contents');
+    const result = await service.keepDuplicateBase(request);
+    assert.equal(result.deletedCount, 1);
+    assert.equal(result.remainingCount, 2);
+    assert.equal(result.stopped.path, names[2]);
+    assert.match(result.stopped.message, /内容已改变/);
+    assert.equal(result.page.groups[0].totalFiles, 3);
+    await assert.rejects(readFile(join(folder, names[1])), { code: 'ENOENT' });
+    assert.equal(await readFile(join(folder, names[2]), 'utf8'), 'new! contents');
+    assert.equal(await readFile(join(folder, names[3]), 'utf8'), 'same contents');
+  });
+});
+
+test('duplicate cleanup does not follow a replacement symlink', async () => {
+  await withService(async ({ root, service }) => {
+    const { folder, names, request } = await duplicateCleanupFixture(root, service, 2);
+    const copy = join(folder, names[1]);
+    const outside = join(root, 'outside.txt');
+    await writeFile(outside, 'same contents');
+    await rm(copy);
+    await symlink(outside, copy);
+    const result = await service.keepDuplicateBase(request);
+    assert.equal(result.deletedCount, 0);
+    assert.equal(result.remainingCount, 1);
+    assert.equal(await realpath(copy), await realpath(outside));
+    assert.equal(await readFile(outside, 'utf8'), 'same contents');
+  });
+});
+
+test('background history survives restart and unfinished work becomes interrupted', async () => {
+  await withService(async ({ database, repository, service }) => {
+    await service.refreshDuplicates();
+    const finished = service.listBackgroundTasks().tasks[0];
+    repository.saveBackgroundTask({ ...finished, id: 'unfinished', state: 'running' });
+    const reopened = await CalculateRepository.open(database);
+    try {
+      const restored = new CalculateService(reopened).listBackgroundTasks().tasks;
+      assert.deepEqual(restored.find(({ id }) => id === finished.id), finished);
+      assert.equal(restored.find(({ id }) => id === 'unfinished').state, 'interrupted');
+    } finally {
+      reopened.close();
+    }
   });
 });
 
@@ -124,12 +412,12 @@ test('node content browsing and database lifecycle are exposed separately', asyn
 
     const database = await service.updateNodeDatabase('library');
     assert.equal(database.exists, true);
-    assert.equal(database.summary.entries, 3);
-    assert.equal(database.summary.files, 2);
+    assert.equal(database.summary.entries, 2);
+    assert.equal(database.summary.files, 1);
     assert.equal(database.summary.directories, 1);
-    assert.equal(database.summary.fingerprintedFiles, 2);
-    assert.equal(database.summary.contentHashedFiles, 2);
-    assert.equal(database.summary.mediaFiles, 1);
+    assert.equal(database.summary.fingerprintedFiles, 1);
+    assert.equal(database.summary.contentHashedFiles, 1);
+    assert.equal(database.summary.mediaFiles, 0);
     assert.equal(database.summary.embeddingVectors, 0);
     assert.ok(database.updatedAt);
   });
@@ -153,6 +441,171 @@ test('empty node database records a completed scan', async () => {
   });
 });
 
+test('browsing saves root and child listings to their own databases and updates the topology', async () => {
+  await withService(async ({ root, service }) => {
+    const folder = join(await realpath(root), 'library');
+    await mkdir(join(folder, 'album'), { recursive: true });
+    await writeFile(join(folder, 'album', 'photo.jpg'), 'photo');
+    await writeFile(join(folder, 'notes.txt'), 'notes');
+    service.mutateGraph((graph) => graph.addNode({ id: 'library', type: 'folder', name: 'Library' }));
+    service.setNodeConfig('library', { root: folder });
+    const browse = (path) => service.listNodeContent('library', path, { saveInventory: true });
+
+    const first = await browse();
+    assert.equal(first.inventoryError, undefined);
+    assert.equal(first.inventory.summary.files, 1);
+    assert.equal(first.inventory.summary.fingerprintedFiles, 0);
+    const [album] = service.directoryTopologies().library.entries;
+    const child = await browse('album');
+    assert.equal(child.inventoryError, undefined);
+    assert.equal(child.inventory.nodeId, album.id);
+    assert.equal(child.inventory.files[0].path, 'photo.jpg');
+    assert.equal(service.directoryTopologies().library.entries[0].indexStats.imageFiles, 1);
+    assert.equal(service.getNodeDatabase('library').summary.mediaFiles, 0);
+
+    const { id } = child.inventory.files[0];
+    await service.saveAndPersistMediaAnalysis({
+      fileId: id, analysis: { type: 'image', embedding: { model: 'test-clip', vector: [1, 0] }, tags: { items: [] } },
+    });
+    const filled = await service.updateNodeDatabase(album.id);
+    assert.equal(filled.summary.fingerprintedFiles, 1);
+    assert.equal(filled.summary.embeddedFiles, 1, 'adding a fingerprint preserves analysis of unchanged content');
+    assert.equal((await browse('album')).inventory.scanId, filled.scanId);
+
+    await writeFile(join(folder, 'album', 'photo.jpg'), 'changed photo');
+    const refreshed = await browse('album');
+    assert.equal(refreshed.inventory.summary.fingerprintedFiles, 0);
+    assert.equal(refreshed.inventory.summary.embeddedFiles, 0);
+    await rm(join(folder, 'album'), { recursive: true, force: true });
+    await mkdir(join(folder, 'new-album'));
+    await rm(join(folder, 'notes.txt'));
+    assert.equal((await browse()).inventory.summary.files, 0);
+    assert.deepEqual(service.directoryTopologies().library.entries.map(({ path }) => path), ['new-album']);
+  });
+});
+
+test('browsing Baidu saves all pages once and keeps the previous listing if a later page fails', async () => {
+  await withService(async ({ repository }) => {
+    const pages = [];
+    let fail = false;
+    const service = new CalculateService(repository, {
+      baiduProviderFactory: () => ({
+        status: async () => ({ state: 'authorized', root: '/files' }),
+        list: async (dir, { start = 0 } = {}) => {
+          pages.push(start);
+          if (fail && start) throw new Error('第二页读取失败');
+          return { dir, root: '/files', hasMore: start === 0, list: [{
+            path: `${dir}/file-${start}.txt`, server_filename: `file-${start}.txt`, isdir: 0, size: 1, md5: 'hash',
+          }] };
+        },
+        stat: async () => { throw Object.assign(new Error('不存在'), { code: 'BAIDU_NOT_FOUND' }); },
+        upload: async () => assert.fail('browsing must not upload a snapshot'),
+      }),
+    });
+    try {
+      repository.createBaiduConnection({
+        id: 'auth', name: 'Cloud', config: { token: { access_token: 'example', authorized_paths: ['/files'] } },
+      });
+      service.mutateGraph((graph) => graph.addNode({ id: 'cloud', type: 'baidu', name: 'Cloud' }));
+      service.setNodeConfig('cloud', { connectionId: 'auth', rootPath: '/files' });
+      const browse = () => service.listNodeContent('cloud', null, { saveInventory: true });
+      const first = await browse();
+      assert.equal(first.inventoryError, undefined);
+      assert.deepEqual(pages, [0, 1]);
+      assert.equal(first.entries.length, 2);
+      assert.equal(first.inventory.summary.fingerprintedFiles, 2);
+      assert.equal(first.inventory.cloudSyncReadiness, null);
+      assert.equal(first.inventory.cloudSync, null);
+      assert.equal((await service.publishNodeIndex('cloud')).cloudSync, null);
+      fail = true;
+      await assert.rejects(browse(), /第二页读取失败/);
+      assert.equal(service.getNodeDatabase('cloud').scanId, first.inventory.scanId);
+      assert.equal(service.getNodeDatabase('cloud').summary.files, 2);
+      assert.equal(service.listBackgroundTasks().tasks.some(({ type }) => type === 'publish'), false);
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('directory pages stay bounded and do not wait for or replace a failed full cloud inventory', async () => {
+  await withService(async ({ repository }) => {
+    const entries = Array.from({ length: 160 }, (_, i) => ({
+      path: `/files/file-${i}.txt`, server_filename: `file-${i}.txt`, isdir: 0, size: 1, md5: 'hash',
+    }));
+    let blockLater = false;
+    let release;
+    let laterStarted;
+    const requested = new Promise((resolve) => { laterStarted = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    const service = new CalculateService(repository, {
+      baiduProviderFactory: () => ({
+        status: async () => ({ state: 'authorized', root: '/files' }),
+        list: async (dir, { start = 0, limit = 200 } = {}) => {
+          if (blockLater && start === 81) {
+            laterStarted();
+            await gate;
+            throw new Error('后续页面失败');
+          }
+          return { dir, root: '/files', hasMore: false, list: entries.slice(start, start + limit) };
+        },
+        stat: async () => { throw Object.assign(new Error('不存在'), { code: 'BAIDU_NOT_FOUND' }); },
+        upload: async () => assert.fail('directory browsing must not upload a snapshot'),
+      }),
+    });
+    const task = async (taskId) => {
+      for (let i = 0; i < 100; i++) {
+        const data = service.listBackgroundTasks().tasks.find(({ id }) => id === taskId);
+        if (data && ['failed', 'completed'].includes(data.state)) return data;
+        await delay(10);
+      }
+      assert.fail('inventory task did not finish');
+    };
+    try {
+      repository.createBaiduConnection({
+        id: 'auth', name: 'Cloud', config: { token: { access_token: 'example', authorized_paths: ['/files'] } },
+      });
+      service.mutateGraph((graph) => graph.addNode({ id: 'cloud', type: 'baidu', name: 'Cloud' }));
+      service.setNodeConfig('cloud', { connectionId: 'auth', rootPath: '/files' });
+      const browse = (start = 0, saveInventory = true) => service.listNodeContentPage('cloud', null, {
+        start, limit: 80, saveInventory,
+      });
+      const initial = await browse();
+      assert.equal(initial.entries.length, 80);
+      assert.equal(initial.nextStart, 80);
+      assert.equal((await task(initial.inventoryTaskId)).state, 'completed');
+      const indexed = await service.getNodeContentIndex('cloud', initial.entries.map(({ path }) => path));
+      assert.equal(indexed.summary.files, 160);
+      assert.equal(indexed.files.length, 80);
+      assert.equal(indexed.cloudSync, null);
+      const cachedLast = await service.listNodeContentPage('cloud', null, {
+        start: 80, limit: 80, saveInventory: false, cachedOnly: true,
+      });
+      assert.equal(cachedLast.cached, true);
+      assert.equal(cachedLast.entries.length, 80);
+      assert.equal(cachedLast.nextStart, null);
+      assert.equal(cachedLast.inventoryTaskId, undefined);
+
+      // Read the next UI page while the second page of the background refresh is blocked.
+      blockLater = true;
+      const refreshing = await browse();
+      await requested;
+      const last = await browse(80, false);
+      assert.equal(last.entries.length, 80);
+      assert.equal(last.nextStart, null);
+      assert.equal(last.entries[0].path, entries[80].path);
+      assert.equal(service.getNodeDatabase('cloud').scanId, indexed.scanId);
+      release();
+      assert.equal((await task(refreshing.inventoryTaskId)).state, 'failed');
+      assert.equal(service.getNodeDatabase('cloud').scanId, indexed.scanId);
+      assert.equal(service.getNodeDatabase('cloud').summary.files, 160);
+    } finally {
+      release();
+      service.closeNodeIndexes();
+    }
+  });
+});
+
 test('local folders can scan and analyze both media types with a cached index', async () => {
   await withService(async ({ root, repository, service }) => {
     const folder = join(root, 'source-folder');
@@ -162,6 +615,10 @@ test('local folders can scan and analyze both media types with a cached index', 
     await writeFile(blocked, 'leave this untouched');
     await writeFile(join(folder, 'image.jpg'), 'image');
     await writeFile(join(folder, 'video.mp4'), 'video');
+    const child = join(folder, 'child');
+    await mkdir(child);
+    await writeFile(join(child, 'nested.jpg'), 'nested image');
+    await writeFile(join(child, 'nested.mp4'), 'nested video');
     service.clipAnalyzer = async (paths) => paths.map((path) => path.endsWith('.jpg')
       ? { type: 'image', embedding: { model: 'test-clip', vector: [1, 0] } }
       : { type: 'video', embedding: { model: 'test-clip' }, keyframes: [{ embedding: { vector: [0, 1] } }] });
@@ -169,17 +626,35 @@ test('local folders can scan and analyze both media types with a cached index', 
     const { node } = await service.createManagedNode({ type: 'folder' }, { root: folder });
     const indexed = await service.updateNodeDatabase(node.id);
     assert.equal(indexed.summary.files, 2);
+    const eligible = (database) => database.files.filter((file) => file.analysisEligible).map((file) => file.path).sort();
+    assert.deepEqual(eligible(indexed), ['image.jpg', 'video.mp4']);
     assert.equal(indexed.summary.embeddingVectors, 0);
     for (const mediaType of ['image', 'video']) {
       assert.equal((await service.startMediaAnalysis(node.id, { mediaType })).total, 1);
       assert.equal((await service.waitForMediaAnalysis(node.id, mediaType)).succeeded, 1);
     }
+    assert.deepEqual(service.getNodeDatabase(node.id).files.map(({ path }) => path), ['child', 'image.jpg', 'video.mp4']);
+    await service.waitForDirectoryDiscovery(node.id);
+    const [childNode] = service.directoryTopologies()[node.id].entries;
+    assert.equal((await service.nodeStatus(childNode.id)).root, await realpath(child));
+    assert.equal((await service.loadNodeDatabase(childNode.id)).exists, false);
+    await assert.rejects(readFile(join(child, '.cubby', 'node.sqlite')), { code: 'ENOENT' });
+    assert.deepEqual(eligible(await service.updateNodeDatabase(childNode.id)), ['nested.jpg', 'nested.mp4']);
+    assert.equal((await service.nodeStatus(childNode.id)).indexStats.files, 2);
+    assert.equal((await service.startMediaAnalysis(childNode.id, { mediaType: 'image' })).total, 1);
+    assert.equal((await service.waitForMediaAnalysis(childNode.id, 'image')).succeeded, 1);
+    const childDb = new CalculateRepository(join(child, '.cubby', 'node.sqlite'));
+    assert.deepEqual(childDb.listFiles({ nodeId: childNode.id }).map(({ path }) => path), ['nested.jpg', 'nested.mp4']);
+    assert.equal(childDb.getNodeComputeIndex(childNode.id).summary.embeddingVectors, 1);
+    childDb.close();
     assert.equal(await readFile(blocked, 'utf8'), 'leave this untouched');
     service.closeNodeIndexes();
     const restarted = new CalculateService(repository, { clipAnalyzer: null });
     try {
       assert.equal(restarted.getNodeDatabase(node.id).summary.embeddedFiles, 2);
       assert.equal((await restarted.nodeStatus(node.id)).indexStats.files, 2);
+      assert.equal((await restarted.loadNodeDatabase(childNode.id)).summary.embeddingVectors, 1);
+      assert.equal((await restarted.browseCatalog({ limit: 20, offset: 0 })).total, 4);
     } finally {
       restarted.closeNodeIndexes();
     }
@@ -227,6 +702,9 @@ test('file indexing does not run CLIP; explicit analysis persists embeddings and
     await service.waitForMediaAnalysis('media', 'video');
     assert.equal((await service.startMediaAnalysis('media', { mediaType: 'image' })).state, 'running');
     assert.equal((await service.waitForMediaAnalysis('media', 'image')).succeeded, 1);
+    const task = service.listBackgroundTasks().tasks.find(({ type, mediaType }) => type === 'media_analysis' && mediaType === 'image');
+    assert.equal(task.state, 'completed');
+    assert.deepEqual(task.progress, { done: 1, total: 1, unit: '文件' });
     assert.equal(service.getMediaAnalysisStatus('media', 'video').total, 0);
     const database = service.getNodeDatabase('media');
     assert.deepEqual(analyzedPaths, [join(folderRoot, 'photo.jpg')]);
@@ -390,6 +868,263 @@ test('managed node creation validates access before adding to graph', async () =
   });
 });
 
+test('creating a folder node discovers real subdirectories without creating file records', async () => {
+  await withService(async ({ root, repository, service }) => {
+    const source = join(root, 'source');
+    await mkdir(join(source, 'Photos', 'Travel'), { recursive: true });
+    await mkdir(join(source, 'Photos', '.cubby', 'internal'), { recursive: true });
+    await mkdir(join(root, 'outside'));
+    await symlink(join(root, 'outside'), join(source, 'linked-folder'));
+    await writeFile(join(source, 'Photos', 'cover.jpg'), 'media');
+    const { node } = await service.createManagedNode({ type: 'folder' }, { root: source });
+    await service.waitForDirectoryDiscovery(node.id);
+    const directories = service.directoryTopologies()[node.id];
+    assert.deepEqual({ ...directories, entries: directories.entries.map(({ path, parentPath, name }) => ({ path, parentPath, name })) }, {
+      state: 'ready',
+      entries: [
+        { path: 'Photos', parentPath: '', name: 'Photos' },
+        { path: 'Photos/Travel', parentPath: 'Photos', name: 'Travel' },
+      ],
+      error: null,
+    });
+    assert.deepEqual(service.snapshot().nodes.map(({ id }) => id), [node.id]);
+    assert.deepEqual(service.snapshot().edges, []);
+    assert.equal(service.getNodeDatabase(node.id).exists, false);
+    await assert.rejects(readFile(join(source, '.cubby', 'node.sqlite')), { code: 'ENOENT' });
+    const renamed = service.updateNode(node.id, { id: 'library' });
+    assert.deepEqual(new CalculateService(repository).directoryTopologies(), { [renamed.id]: directories });
+  });
+});
+
+test('rescanning a legacy recursive database moves existing analysis to the child database', async () => {
+  await withService(async ({ root, service }) => {
+    const source = join(root, 'legacy');
+    const child = join(source, 'album');
+    await mkdir(child, { recursive: true });
+    await mkdir(join(source, '.cubby'));
+    const { node } = await service.createManagedNode({ type: 'folder' }, { root: source });
+    const old = new CalculateRepository(join(source, '.cubby', 'node.sqlite'));
+    old.initializeNodeIndex(node);
+    old.upsertFiles(node.id, [{
+      id: 'legacy-photo', path: 'album/photo.jpg', name: 'photo.jpg', kind: 'file',
+      md5: 'old-md5', mediaType: 'image', size: 50,
+    }], 'legacy-scan');
+    old.upsertMedia({
+      fileId: 'legacy-photo', type: 'image', modelId: 'test-clip', algorithm: 'clip',
+      frames: [{ vector: [1, 0] }], tags: [{ name: '旅行', score: 0.9 }],
+    });
+    old.close();
+    await service.waitForDirectoryDiscovery(node.id);
+    const [album] = service.directoryTopologies()[node.id].entries;
+    assert.deepEqual((await service.updateNodeDatabase(node.id)).files.map(({ path }) => path), ['album']);
+    const migrated = await service.loadNodeDatabase(album.id);
+    assert.equal(migrated.files[0].path, 'photo.jpg');
+    assert.equal(migrated.files[0].md5, 'old-md5');
+    assert.equal(migrated.files[0].index.clipVectors, 1);
+    assert.equal(migrated.files[0].index.tags[0].name, '旅行');
+    assert.equal((await service.browseCatalog({ limit: 20, offset: 0 })).total, 1);
+  });
+});
+
+test('automatic local inventory indexes roots and children, including empty directories, and skips unchanged files', async () => {
+  await withService(async ({ root, repository, service: setup }) => {
+    const source = join(root, 'automatic');
+    await mkdir(join(source, 'album', 'empty'), { recursive: true });
+    await writeFile(join(source, 'root.txt'), 'root file');
+    await writeFile(join(source, 'album', 'photo.jpg'), 'image');
+    await writeFile(join(source, 'album', 'video.mp4'), 'video');
+    await writeFile(join(source, 'album', 'zz-note.txt'), 'note');
+    const { node } = await setup.createManagedNode({ type: 'folder' }, { root: source });
+    await setup.waitForDirectoryDiscovery(node.id);
+    const service = new CalculateService(repository, {
+      automaticInventory: true,
+      clipAnalyzer: () => assert.fail('inventory must not start media analysis'),
+    });
+    try {
+      service.startAutomaticInventory();
+      await service.waitForDirectoryDiscovery(node.id);
+      const tree = service.directoryTopologies()[node.id];
+      assert.equal(tree.state, 'ready');
+      assert.deepEqual(tree.inventoryErrors, {});
+      assert.deepEqual({ ...tree.rootIndexStats }, { files: 1, bytes: 9, fingerprintedFiles: 1, imageFiles: 0, videoFiles: 0, mediaFiles: 0, mediaBytes: 0, analyzedFiles: 0 });
+      const [album, empty] = tree.entries;
+      assert.deepEqual({ ...album.indexStats }, { files: 3, bytes: 14, fingerprintedFiles: 3, imageFiles: 1, videoFiles: 1, mediaFiles: 2, mediaBytes: 10, analyzedFiles: 0 });
+      assert.deepEqual({ ...empty.indexStats }, { files: 0, bytes: 0, fingerprintedFiles: 0, imageFiles: 0, videoFiles: 0, mediaFiles: 0, mediaBytes: 0, analyzedFiles: 0 });
+      assert.deepEqual(service.listFiles({ nodeId: node.id, kind: 'file' }).map(({ name }) => name), ['root.txt']);
+      const [photo] = service.listFiles({ nodeId: album.id, kind: 'file' });
+      assert.equal(photo.md5, createHash('md5').update('image').digest('hex'));
+      for (const modelId of ['test-clip-v1', 'test-clip-v2']) {
+        service.saveMediaAnalysis({
+          fileId: photo.id, modelId,
+          frames: [{ frameIndex: 0, vector: [1, 0] }, { frameIndex: 1, vector: [0, 1] }],
+        });
+      }
+      const analyzedTree = service.directoryTopologies()[node.id];
+      assert.equal(analyzedTree.rootIndexStats.analyzedFiles, 0);
+      assert.equal(analyzedTree.entries[0].indexStats.analyzedFiles, 1);
+      assert.equal(analyzedTree.entries[0].indexStats.mediaFiles, 2);
+      const scan = service.getNodeDatabase(album.id).scanId;
+      await service.startDirectoryDiscovery(node.id);
+      assert.equal(service.getNodeDatabase(album.id).scanId, scan);
+      await writeFile(join(source, 'album', 'photo.jpg'), 'new image');
+      await service.startDirectoryDiscovery(node.id);
+      assert.notEqual(service.getNodeDatabase(album.id).scanId, scan);
+      assert.equal(service.listFiles({ nodeId: album.id, kind: 'file' })[0].md5,
+        createHash('md5').update('new image').digest('hex'));
+      assert.equal(service.directoryTopologies()[node.id].entries[0].indexStats.analyzedFiles, 0);
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('Baidu inventory uploads only ready directories and restores the completed media snapshot', async () => {
+  await withService(async ({ repository, root }) => {
+    const saved = new Map();
+    const listings = [];
+    const uploads = [];
+    const directory = '/photos/album';
+    const snapshot = `${directory}/.cubby/node.sqlite`;
+    let hasMd5 = false;
+    let service, nodeId;
+    const progress = [];
+    const file = (path, isdir, fs_id) => ({ path, server_filename: posix.basename(path), isdir, fs_id, md5: 'provider-md5', size: 10 });
+    const missing = () => Object.assign(new Error('不存在'), { code: 'BAIDU_NOT_FOUND' });
+    const factory = ({ rootPath }) => ({
+      status: async () => ({ state: 'authorized', root: rootPath }),
+      list: async (path) => {
+        listings.push(path);
+        if (path === directory) progress.push(service.directoryTopologies()[nodeId].inventoryProgress);
+        return {
+          dir: path, root: rootPath, hasMore: false,
+          list: path === '/photos' ? [file(directory, 1)] : [
+            file(`${directory}/photo.jpg`, 0, 1),
+            { ...file(`${directory}/notes.txt`, 0, 10), md5: hasMd5 ? 'provider-md5' : null },
+          ],
+        };
+      },
+      stat: async (path) => {
+        if (!saved.has(path)) throw missing();
+        const data = saved.get(path);
+        return Buffer.isBuffer(data) ? {
+          ...file(path, 0, 2),
+          size: data.length, md5: createHash('md5').update(data).digest('hex'),
+        } : file(path, 1);
+      },
+      mkdir: async (parent, name) => {
+        assert.equal(parent, directory);
+        saved.set(`${parent}/${name}`, true);
+      },
+      upload: async (local, { remoteDir, fileName }) => {
+        const path = `${remoteDir}/${fileName}`;
+        assert.equal(service.directoryTopologies()[nodeId].inventoryProgress.phase, 'done',
+          'a ready directory must not delay inventory of later directories');
+        uploads.push(path);
+        saved.set(path, await readFile(local));
+        return { remotePath: `${remoteDir}/${fileName}` };
+      },
+      download: async (id, destination) => {
+        assert.equal(id, 2, 'only restore the directory database');
+        await writeFile(destination, saved.get(snapshot));
+        return { path: destination };
+      },
+    });
+    repository.createBaiduConnection({
+      id: 'album-auth', name: 'Cloud', config: { token: { access_token: 'test', authorized_paths: ['/photos'] } },
+    });
+    service = new CalculateService(repository, { baiduProviderFactory: factory, automaticInventory: true });
+    try {
+      const { node } = await service.createManagedNode({ type: 'baidu' }, { connectionId: 'album-auth', rootPath: '/photos' });
+      nodeId = node.id;
+      await service.waitForDirectoryDiscovery(node.id);
+      const tree = service.directoryTopologies()[node.id];
+      assert.deepEqual(progress, [
+        { phase: 'listing', path: 'album', discovered: 2, completed: 1, listedFiles: 0 },
+      ]);
+      assert.deepEqual(tree.inventoryProgress, {
+        phase: 'done', path: 'album', discovered: 2, completed: 2, listedFiles: 2,
+      });
+      assert.deepEqual(tree.inventoryErrors, {});
+      const [album] = tree.entries;
+      const photo = service.getNodeDatabase(album.id).files.find(({ name }) => name === 'photo.jpg');
+      assert.equal(photo.md5, 'provider-md5');
+      assert.equal(tree.rootIndexStats.files, 0);
+      assert.equal(album.indexStats.mediaBytes, 10);
+      assert.deepEqual(listings, ['/photos', directory]);
+      assert.deepEqual(uploads, []);
+      assert.equal((await service.publishNodeIndex(nodeId)).cloudSync, null);
+      await service.saveAndPersistMediaAnalysis({
+        fileId: photo.id,
+        analysis: { type: 'image', embedding: { model: 'test-clip', vector: [1, 0] }, tags: { items: [] } },
+      });
+      const blocked = await service.publishNodeIndex(album.id);
+      assert.equal(blocked.cloudSyncReadiness, 'md5');
+      assert.equal(blocked.indexStats.analyzedFiles, 1);
+      assert.deepEqual(uploads, []);
+      hasMd5 = true;
+      await service.startDirectoryDiscovery(node.id);
+      assert.deepEqual(uploads, [snapshot]);
+      await service.startDirectoryDiscovery(node.id);
+      assert.deepEqual(uploads, [snapshot]);
+      const restored = new CalculateService(repository, { baiduProviderFactory: factory, nodeIndexCacheRoot: join(root, 'fresh-cache') });
+      try {
+        const database = await restored.loadNodeDatabase(album.id);
+        assert.equal(database.files.find(({ name }) => name === 'photo.jpg').index.clipVectors, 1);
+      } finally {
+        restored.closeNodeIndexes();
+      }
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
+test('Baidu directory discovery follows all root pages and retains a known branch on a partial refresh', async () => {
+  await withService(async ({ repository }) => {
+    const directory = (name, parent = '/photos') => ({
+      server_filename: name, path: `${parent}/${name}`, isdir: 1,
+    });
+    let fail = false;
+    const calls = [];
+    const service = new CalculateService(repository, {
+      baiduProviderFactory: () => ({
+        status: async () => ({ state: 'authorized', root: '/photos' }),
+        list: async (path, { start = 0 } = {}) => {
+          calls.push([path, start]);
+          if (fail && path === '/photos/Travel') throw new Error('目录暂时不可访问');
+          const list = path !== '/photos'
+            ? path === '/photos/Travel' ? [directory('Japan', path), directory('.cubby', path)] : []
+            : start === 0 ? [directory('Family')] : [directory('Travel')];
+          return { dir: path, root: '/photos', list, hasMore: path === '/photos' && start === 0 };
+        },
+      }),
+    });
+    repository.createBaiduConnection({
+      id: 'baidu-test',
+      name: 'Test',
+      config: { token: { access_token: 'test', authorized_paths: ['/photos'] } },
+    });
+    const { node } = await service.createManagedNode({ type: 'baidu' }, { connectionId: 'baidu-test', rootPath: '/photos' });
+    await service.waitForDirectoryDiscovery(node.id);
+    assert.deepEqual(calls, [
+      ['/photos', 0], ['/photos', 1], ['/photos/Family', 0],
+      ['/photos/Travel', 0], ['/photos/Travel/Japan', 0],
+    ]);
+    const ready = service.directoryTopologies()[node.id];
+    assert.equal(ready.state, 'ready');
+    assert.deepEqual(ready.entries.map(({ path }) => path), ['Family', 'Travel', 'Travel/Japan']);
+    fail = true;
+    await service.startDirectoryDiscovery(node.id);
+    const partial = service.directoryTopologies()[node.id];
+    assert.equal(partial.state, 'partial');
+    assert.deepEqual(partial.entries, ready.entries);
+    assert.match(partial.error, /目录暂时不可访问/);
+    const tasks = service.listBackgroundTasks().tasks.filter(({ type }) => type === 'cloud_inventory');
+    assert.ok(tasks.some(({ state, progress }) => state === 'completed' && progress.done === 4 && progress.total === 4));
+    assert.ok(tasks.some(({ state, error }) => state === 'partial' && /目录暂时不可访问/.test(error)));
+  });
+});
+
 test('baidu connection owns tokens and nodes select authorized_paths explicitly', async () => {
   await withService(async ({ repository }) => {
     const calls = [];
@@ -436,6 +1171,7 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
       baiduProviderFactory: factory,
       baiduOAuthConfig: {
         appKey: 'server-key',
+        appName: '默认相册应用',
         secretKey: 'server-secret',
         redirectUri: 'https://state.example.test/api/baidu/oauth/callback',
       },
@@ -443,6 +1179,7 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
     assert.deepEqual(service.baiduAuthorizationStatus(), {
       configured: true,
       callbackOrigin: 'https://state.example.test',
+      defaultAppName: '默认相册应用',
       error: null,
     });
     await assert.rejects(
@@ -452,11 +1189,14 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
     assert.deepEqual(service.listBaiduConnections(), []);
     const started = await service.beginBaiduAuthorization({
       name: '我的百度网盘',
+      appName: ' 自有相册应用 ',
       appKey: ' user-app-key ',
       secretKey: ' user-secret-key ',
     });
     assert.equal(started.authorization.url, 'https://example.test/oauth');
     assert.equal(started.connection.state, 'authorizing');
+    assert.equal(started.connection.appName, '自有相册应用');
+    assert.equal(service.setBaiduConnectionAppName(started.connection.id, '修正后的应用名').appName, '修正后的应用名');
     assert.equal(repository.getBaiduConnectionConfig(started.connection.id).config.appKey, 'user-app-key');
     assert.equal(repository.getBaiduConnectionConfig(started.connection.id).config.secretKey, 'user-secret-key');
     assert.equal(JSON.stringify(started).includes('user-secret-key'), false);
@@ -476,6 +1216,7 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
       state: 'state-1',
     });
     assert.deepEqual(connection.authorizedPaths, ['/照片', '/视频']);
+    assert.equal(connection.appName, '修正后的应用名');
     assert.equal(JSON.stringify(service.listBaiduConnections()).includes('user-secret-key'), false);
     assert.equal(JSON.stringify(service.listBaiduConnections()).includes('"access_token"'), false);
     const result = await service.createManagedNode(
@@ -505,6 +1246,14 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
     );
     assert.equal(repeated.node.id, 'cloud-photos');
     assert.equal(repeated.node.name, '网盘相册');
+    assert.deepEqual(service.listBaiduConnections()[0].nodes, [
+      { id: 'cloud-photos', name: '网盘相册', path: '/照片' },
+    ]);
+    assert.throws(() => service.deleteBaiduConnection(connection.id), { code: 'GRAPH_NODE_IN_USE' });
+    const unused = await service.beginBaiduAuthorization({});
+    assert.equal(unused.connection.appName, '默认相册应用');
+    service.deleteBaiduConnection(unused.connection.id);
+    assert.deepEqual(service.listBaiduConnections().map(({ id }) => id), [connection.id]);
   });
 });
 
@@ -515,6 +1264,7 @@ test('manual Baidu credentials can start OAuth with only a server callback confi
     assert.deepEqual(service.baiduAuthorizationStatus(), {
       configured: false,
       callbackOrigin: 'https://state.example.test',
+      defaultAppName: null,
       error: null,
     });
     await assert.rejects(service.beginBaiduAuthorization({}), /请填写 AppKey 和 SecretKey/);
@@ -535,6 +1285,7 @@ test('baidu node uploads and reloads its database from the authorized root', asy
       database: null,
       uploadedPath: null,
       rejectUpload: true,
+      uploadAttempts: 0,
       pages: [],
       downloads: [],
     };
@@ -547,10 +1298,11 @@ test('baidu node uploads and reloads its database from the authorized root', asy
       isdir: isDirectory ? 1 : 0,
       size,
       md5: isDirectory ? null : createHash('md5').update(
-        path.endsWith('node.sqlite') ? remote.database : photo,
+        path.endsWith('node.sqlite') ? remote.database
+          : remote.changedPhoto && path === `${remoteRoot}/photo.jpg` ? 'changed photo' : photo,
       ).digest('hex'),
       server_mtime: 1_700_000_000,
-      thumbs: /\.jpg$/.test(path) ? { url3: `https://thumbnail0.baidupcs.com/${fsId}?rev=${remote.rejectUpload ? 0 : 1}` } : undefined,
+      thumbs: /\.jpg$/.test(path) ? { url3: `https://thumbnail0.baidupcs.com/${fsId}?rev=${remote.freshPreviews ? 1 : 0}` } : undefined,
     });
     const providerFactory = () => ({
       status: async () => ({
@@ -563,10 +1315,14 @@ test('baidu node uploads and reloads its database from the authorized root', asy
         if (path === remoteRoot) {
           remote.pages.push(start);
           list.push(entry(`${remoteRoot}/photo.jpg`, false, photo.length, 1));
-          for (let i = 0; i < 198; i++) list.push(entry(`${remoteRoot}/note-${i}.txt`, false, photo.length, i + 3));
+          for (let i = 0; i < 198; i++) list.push(entry(`${remoteRoot}/note-${i}.txt`, false, photo.length + Number(i === 0 && remote.changedNote === true), i + 3));
           list.push(entry(`${remoteRoot}/clip.mp4`, false, photo.length, 301));
           list.push(entry(`${remoteRoot}/later.jpg`, false, photo.length, 202));
+          list.push(entry(`${remoteRoot}/子目录`, true));
           if (remote.directory) list.unshift(entry(`${remoteRoot}/.cubby`, true));
+        } else if (path === `${remoteRoot}/子目录`) {
+          list.push(entry(`${path}/nested.jpg`, false, photo.length, 302));
+          list.push(entry(`${path}/nested.mp4`, false, photo.length, 303));
         } else if (path === `${remoteRoot}/.cubby` && remote.database) {
           list.push(entry(
             `${remoteRoot}/.cubby/node.sqlite`,
@@ -597,10 +1353,24 @@ test('baidu node uploads and reloads its database from the authorized root', asy
         remote.directory = true;
         return { path: `${parent}/${name}` };
       },
-      upload: async (localFile, { remoteDir, fileName }) => {
-        if (remote.rejectUpload) throw new Error('upload failed');
+      upload: async (localFile, { remoteDir, fileName, onProgress }) => {
+        remote.uploadAttempts++;
+        if (remote.rejectUpload) {
+          const error = new Error('upload rejected');
+          error.code = 'BAIDU_FORBIDDEN';
+          error.details = { errno: -7, httpStatus: 403, data: { access_token: 'do-not-return' } };
+          throw error;
+        }
         remote.database = await readFile(localFile);
         remote.uploadedPath = `${remoteDir}/${fileName}`;
+        if (remote.mismatchedMd5) {
+          if (remote.corruptDatabase) remote.database[0] ^= 1;
+          onProgress({ phase: 'verifying' });
+          const error = new Error('metadata MD5 does not match');
+          error.code = 'BAIDU_VERIFY_FAILED';
+          error.details = { checks: { size: true, md5: false } };
+          throw error;
+        }
         return { remotePath: remote.uploadedPath, size: remote.database.length };
       },
       download: async (fsId, destination) => {
@@ -640,7 +1410,11 @@ test('baidu node uploads and reloads its database from the authorized root', asy
     const indexed = await service.updateNodeDatabase('cloud');
     assert.equal(indexed.summary.files, 201);
     assert.equal(indexed.summary.fingerprintedFiles, 201);
-    assert.equal(indexed.cloudSync, 'error');
+    assert.deepEqual(indexed.files.filter((file) => file.analysisEligible).map((file) => file.name).sort(), ['clip.mp4', 'later.jpg', 'photo.jpg']);
+    assert.equal(indexed.cloudSync, null);
+    assert.equal(indexed.cloudSyncReadiness, null);
+    assert.equal(indexed.cloudSyncError, null);
+    assert.equal(remote.uploadAttempts, 0);
     assert.deepEqual(remote.pages, [0, 200]);
     assert.deepEqual(remote.downloads, []);
     service.closeNodeIndexes();
@@ -659,7 +1433,7 @@ test('baidu node uploads and reloads its database from the authorized root', asy
         if (path.includes(bad.id)) throw new Error('unsupported image');
         return {
           type: 'image', embedding: { model: 'test-clip', vector: [1, 0] },
-          tags: { items: [] },
+          tags: { items: [{ name: '照片标签', score: 0.9 }] },
         };
       }),
     });
@@ -667,18 +1441,24 @@ test('baidu node uploads and reloads its database from the authorized root', asy
     assert.equal(cachedCatalog.total, 2);
     assert.equal(cachedCatalog.nodes[0].status, 'indexed');
     assert.deepEqual(remote.downloads, []);
-    assert.equal((await resumed.loadNodeDatabase('cloud')).summary.files, 201);
-    remote.rejectUpload = false;
+    const cached = await resumed.loadNodeDatabase('cloud');
+    assert.equal(cached.summary.files, 201);
+    assert.equal((await resumed.publishNodeIndex('cloud')).cloudSyncReadiness, null);
+    assert.equal(remote.uploadAttempts, 0);
+    remote.freshPreviews = true;
     assert.equal((await resumed.startMediaAnalysis('cloud', { mediaType: 'image' })).total, 2);
     const analysis = await resumed.waitForMediaAnalysis('cloud', 'image');
     assert.equal(analysis.succeeded, 1);
     assert.equal(analysis.failures.length, 1);
-    assert.equal(resumed.getNodeDatabase('cloud').cloudSync, null);
+    assert.equal(resumed.getNodeDatabase('cloud').cloudSync, 'pending');
+    assert.equal(resumed.getNodeDatabase('cloud').cloudSyncError, null);
     resumed.clipAnalyzer = async (paths) => paths.map(() => ({
       type: 'image', embedding: { model: 'test-clip', vector: [1, 0] }, tags: { items: [] },
     }));
     assert.equal((await resumed.startMediaAnalysis('cloud', { mediaType: 'image', retry: true })).total, 1);
     assert.equal((await resumed.waitForMediaAnalysis('cloud', 'image')).succeeded, 1);
+    assert.equal(remote.uploadAttempts, 0, 'completed images must wait for the video');
+    assert.equal(resumed.listBackgroundTasks().tasks.filter(({ type }) => type === 'publish').length, 0);
     assert.deepEqual(remote.downloads, []);
     assert.deepEqual(new Set(previews), new Set(['/1', '/202']));
     assert.equal(resumed.getMediaAnalysisStatus('cloud', 'video'), null);
@@ -689,6 +1469,20 @@ test('baidu node uploads and reloads its database from the authorized root', asy
     assert.equal((await resumed.startMediaAnalysis('cloud', { mediaType: 'video' })).total, 1);
     assert.equal((await resumed.waitForMediaAnalysis('cloud', 'video')).succeeded, 1);
     assert.deepEqual(remote.downloads, [301]);
+    assert.equal(remote.uploadAttempts, 1);
+    assert.equal(resumed.getNodeDatabase('cloud').cloudSyncReadiness, 'ready');
+    assert.deepEqual(resumed.getNodeDatabase('cloud').cloudSyncError, {
+      step: '上传节点数据库',
+      message: '百度网盘拒绝访问该位置',
+      code: 'BAIDU_FORBIDDEN',
+      errno: -7,
+      httpStatus: 403,
+    });
+    remote.rejectUpload = false;
+    assert.equal((await resumed.updateNodeDatabase('cloud')).cloudSync, 'error');
+    assert.equal(remote.uploadAttempts, 1, 'unchanged scan must not retry the failed upload');
+    assert.equal((await resumed.publishNodeIndex('cloud')).cloudSync, null);
+    assert.equal(remote.uploadAttempts, 2);
     assert.equal(remote.uploadedPath, `${remoteRoot}/.cubby/node.sqlite`);
     assert.deepEqual(repository.listFiles({ nodeId: 'cloud' }), []);
     resumed.closeNodeIndexes();
@@ -711,7 +1505,147 @@ test('baidu node uploads and reloads its database from the authorized root', asy
     assert.equal(loaded.summary.embeddedFiles, 3);
     assert.equal(loaded.files[0].nodeId, 'cloud-renamed');
     assert.equal(loaded.files[0].id, indexed.files[0].id);
+    remote.mismatchedMd5 = true;
+    remote.corruptDatabase = true;
+    remote.changedNote = true;
+    const corrupt = await reconnected.updateNodeDatabase('cloud-renamed');
+    assert.equal(corrupt.cloudSync, 'error');
+    assert.equal(corrupt.cloudSyncError.code, 'CLOUD_INDEX_CONTENT_MISMATCH');
+    assert.equal(corrupt.summary.files, 201);
+    remote.corruptDatabase = false;
+    const verified = await reconnected.publishNodeIndex('cloud-renamed');
+    assert.equal(verified.cloudSync, null);
+    assert.equal(verified.cloudSyncError, null);
+    assert.deepEqual(remote.downloads, [301, 2, 2, 2], 'verify only the remote SQLite snapshot');
     reconnected.closeNodeIndexes();
+
+    const cleanRepository = await CalculateRepository.open(join(root, 'new-machine', 'calculate.sqlite'));
+    const clean = new CalculateService(cleanRepository, { baiduProviderFactory: providerFactory, clipAnalyzer: null });
+    try {
+      cleanRepository.createBaiduConnection({
+        id: 'new-authorization',
+        name: 'Cloud',
+        config: { token: { access_token: 'new-token', authorized_paths: [remoteRoot] } },
+      });
+      const { node } = await clean.createManagedNode({ type: 'baidu' }, {
+        connectionId: 'new-authorization', rootPath: remoteRoot,
+      });
+      assert.notEqual(node.id, 'cloud-renamed');
+      const { database: validSnapshot } = remote;
+      const staged = join(root, 'snapshot-fixture', 'node.sqlite');
+      await mkdir(join(root, 'snapshot-fixture'));
+      await writeFile(staged, validSnapshot);
+      const snapshot = await CalculateRepository.open(staged);
+      snapshot.setStateMeta('baidu_root_path', '/不同的目录');
+      snapshot.close();
+      remote.database = await readFile(staged);
+      await assert.rejects(clean.loadNodeDatabase(node.id), { code: 'NODE_DATABASE_IDENTITY_MISMATCH' });
+
+      const legacy = await CalculateRepository.open(staged);
+      legacy.setStateMeta('baidu_root_path', '');
+      legacy.close();
+      remote.database = await readFile(staged);
+      const downloadsBeforeRestore = remote.downloads.length;
+      const restored = await clean.loadNodeDatabase(node.id);
+      const photoByName = (db) => db.files.find((file) => file.name === 'photo.jpg');
+      assert.equal(restored.summary.embeddedFiles, 3);
+      assert.notEqual(photoByName(restored).id, photoByName(loaded).id);
+      assert.equal(photoByName(restored).index.clipVectors, 1);
+      assert.ok(photoByName(restored).index.tags.some((tag) => tag.name === '照片标签'));
+      assert.deepEqual(remote.downloads.slice(downloadsBeforeRestore), [2]);
+      remote.mismatchedMd5 = false;
+      const rescanned = await clean.updateNodeDatabase(node.id);
+      assert.deepEqual(photoByName(rescanned).index, photoByName(restored).index);
+      for (const mediaType of ['image', 'video']) {
+        assert.equal((await clean.startMediaAnalysis(node.id, { mediaType })).total, 0);
+        assert.equal((await clean.waitForMediaAnalysis(node.id, mediaType)).state, 'completed');
+      }
+      assert.deepEqual(remote.downloads.slice(downloadsBeforeRestore), [2], 'do not fetch media when the analysis is already saved');
+      remote.changedPhoto = true;
+      const attemptsBeforeChange = remote.uploadAttempts;
+      const changed = await clean.updateNodeDatabase(node.id);
+      assert.equal(photoByName(changed).index.clipVectors, 0);
+      assert.deepEqual(photoByName(changed).index.tags, []);
+      assert.equal(changed.summary.embeddedFiles, 2);
+      assert.equal(changed.cloudSyncReadiness, 'media');
+      assert.equal(remote.uploadAttempts, attemptsBeforeChange);
+      clean.closeNodeIndexes();
+      cleanRepository.updateBaiduConnectionConfig('new-authorization', {
+        appKey: 'test-app',
+        secretKey: 'test-secret',
+        redirectUri: 'https://example.com/api/baidu/oauth/callback',
+        token: { access_token: 'test-token', authorized_paths: ['/其他目录'] },
+      });
+      const disconnected = new CalculateService(cleanRepository, { clipAnalyzer: null });
+      try {
+        const status = await disconnected.nodeStatus(node.id);
+        assert.equal(status.state, 'directory_unauthorized');
+        assert.equal(status.root, remoteRoot);
+        assert.equal(status.indexStats.files, 201);
+        const offline = await disconnected.loadNodeDatabase(node.id);
+        assert.equal(photoByName(offline).md5, photoByName(changed).md5);
+        assert.equal(offline.summary.embeddedFiles, 2);
+        await assert.rejects(disconnected.listNodeContent(node.id), { code: 'IO_NODE_IO_FAILED' });
+        await assert.rejects(disconnected.startMediaAnalysis(node.id, { mediaType: 'image' }), /授权不包含此目录/);
+      } finally {
+        disconnected.closeNodeIndexes();
+      }
+    } finally {
+      clean.closeNodeIndexes();
+      cleanRepository.close();
+    }
+  });
+});
+
+test('storage cleanup filters inventory and analyzed media, and paginates by size across nodes', async () => {
+  await withService(async ({ root, service }) => {
+    try {
+      for (const [nodeId, entries] of [
+        ['a', [['Screenshot 01.png', 120], ['renamed.png', 90, 'image', 1440, 1920, '屏幕截图'],
+          ['small.jpg', 40, 'image', 600, 799], ['edge.jpg', 30, 'image', 600, 800]]],
+        ['b', [['largest.zip', 180], ['small-video.mp4', 120, 'video', 479, 854],
+          ['Screenshot notes.txt', 10], ['unmeasured.jpg', 5]]],
+      ]) {
+        const folder = join(root, nodeId);
+        await mkdir(folder);
+        service.mutateGraph((graph) => graph.addNode({ id: nodeId, type: 'folder', name: nodeId }));
+        service.setNodeConfig(nodeId, { root: folder });
+        for (const [name, size] of entries) await writeFile(join(folder, name), Buffer.alloc(size));
+        const files = await service.scanNode(nodeId);
+        for (const [name, , type, width, height, tag] of entries) {
+          if (!type) continue;
+          service.saveMediaAnalysis({
+            fileId: files.find((file) => file.name === name).id,
+            analysis: {
+              type, media: { width, height },
+              embedding: { model: 'test-clip', vector: [1, 0] },
+              keyframes: [{ vector: [1, 0] }],
+              tags: { items: tag ? [{ name: tag, score: 0.9 }] : [] },
+            },
+          });
+        }
+      }
+
+      const query = { offset: 0, limit: 10, minBytes: 120 };
+      const screenshots = await service.browseCleanup({ ...query, category: 'screenshots' });
+      assert.deepEqual(screenshots.files.map(({ name, reason }) => [name, reason]), [
+        ['Screenshot 01.png', 'filename'], ['renamed.png', 'tag'],
+      ]);
+      const quality = await service.browseCleanup({ ...query, category: 'quality' });
+      assert.deepEqual(quality.files.map(({ name, width, height }) => [name, width, height]), [
+        ['small-video.mp4', 479, 854], ['small.jpg', 600, 799],
+      ]);
+      const first = await service.browseCleanup({ ...query, category: 'large', limit: 1 });
+      const rest = await service.browseCleanup({ ...query, category: 'large', offset: 1 });
+      assert.equal(first.total, 3);
+      assert.equal(first.files[0].name, 'largest.zip');
+      assert.equal(rest.total, 3);
+      assert.deepEqual(new Set(rest.files.map(({ name }) => name)), new Set(['Screenshot 01.png', 'small-video.mp4']));
+      const scoped = await service.browseCleanup({ ...query, category: 'large', nodeId: 'a', minBytes: 121 });
+      assert.equal(scoped.total, 0);
+    } finally {
+      service.closeNodeIndexes();
+    }
   });
 });
 
@@ -725,7 +1659,7 @@ test('global catalog paginates across nodes and ranks semantic matches within th
       assert.equal(model, modelId);
       return [1, 0];
     };
-    for (const [nodeId, cosine] of [['a', 0.2], ['b', 0.9]]) {
+    for (const [nodeId, cosine] of [['a', 0.25], ['b', 0.9]]) {
       const folder = join(root, nodeId);
       await mkdir(folder);
       await writeFile(join(folder, `${nodeId}.jpg`), 'test picture');
@@ -748,20 +1682,100 @@ test('global catalog paginates across nodes and ranks semantic matches within th
       const other = await service.browseCatalog({ mediaType: 'other', limit: 2, offset: 0 });
       assert.equal(other.total, 2);
       assert.ok(other.files.every((file) => file.name === 'notes.txt'));
+      assert.ok(other.files.every((file) => !file.clipVectors && !file.tags.length));
       const query = { query: '森林里的小鹿', mediaType: 'image', limit: 10 };
       const search = await service.searchCatalog(query);
       assert.deepEqual(search.files.map((file) => file.nodeId), ['b', 'a']);
+      assert.ok(search.files.every((file) => file.clipVectors === 1 && file.clipModels[0] === modelId));
       assert.ok(search.files.every((file) => file.timestampS === undefined));
-      assert.equal(search.hasAnalyzedMedia, true);
+      assert.deepEqual(search.coverage, { totalNodes: 2, fileNodes: 2, visualNodes: 2, visualUnavailable: false });
+      assert.ok(search.files.every((file) => file.matches.join() === 'visual'));
       const scoped = await service.searchCatalog({ ...query, nodeId: 'a', limit: 1 });
       assert.deepEqual(scoped.files.map((file) => file.nodeId), ['a']);
       assert.equal(requests, 1, 'filter changes reuse the query vector');
       assert.deepEqual(await service.searchCatalog({ ...query, mediaType: 'video' }), {
-        files: [], hasAnalyzedMedia: false,
+        files: [], coverage: { totalNodes: 2, fileNodes: 2, visualNodes: 0, visualUnavailable: false },
       });
+
+      const library = join(root, 'library');
+      const leaf = join(library, 'photos', 'travel');
+      await mkdir(leaf, { recursive: true });
+      await writeFile(join(leaf, 'trip.jpg'), 'test picture');
+      const { node: parent } = await service.createManagedNode({ type: 'folder' }, { root: library });
+      await service.waitForDirectoryDiscovery(parent.id);
+      const [photos, travel] = service.directoryTopologies()[parent.id].entries;
+      service.updateNode(parent.id, { name: '家庭资料' });
+      service.updateNode(photos.id, { name: '相册' });
+      const [file] = await service.scanNode(travel.id);
+      service.saveMediaAnalysis({
+        fileId: file.id,
+        analysis: { type: 'image', embedding: { model: modelId, vector: [1, 0] } },
+      });
+      const nodePath = '家庭资料 / 相册 / travel';
+      const nestedPage = await service.browseCatalog({ nodeId: travel.id, limit: 10, offset: 0 });
+      assert.deepEqual(nestedPage.files.map((entry) => entry.nodePath), [nodePath]);
+      const nestedSearch = await service.searchCatalog({ ...query, nodeId: travel.id });
+      assert.deepEqual(nestedSearch.files.map((entry) => entry.nodePath), [nodePath]);
+      const pathSearch = await service.searchCatalog({ query: '相册/travel', nodeId: travel.id });
+      assert.deepEqual(pathSearch.files.map(({ name, matches }) => [name, matches]), [['trip.jpg', ['path']]]);
+      assert.equal(page.files[0].nodePath, 'a');
     } finally {
       service.closeNodeIndexes();
     }
+  });
+});
+
+test('hybrid catalog finds ordinary files, combines evidence, and drops weak visual matches', async () => {
+  await withService(async ({ root, service }) => {
+    const model = 'chinese-clip-vit-b16-int8';
+    const files = ['海边旅行.mp4', '海边.txt', 'wave.jpg', 'weak.jpg', '旅行报销.txt'];
+    for (const name of files) await writeFile(join(root, name), 'test asset');
+    service.mutateGraph((graph) => graph.addNode({ id: 'travel', type: 'folder', name: '旅行记录' }));
+    service.setNodeConfig('travel', { root });
+    service.clipQueryEncoder = async (query) => {
+      if (query === '海边.txt' || query === '退潮' || query === '日落') throw new Error('model offline');
+      return query === '海边' ? [1, 0, 0] : [0, 0, 1];
+    };
+    const scanned = await service.scanNode('travel');
+    const fileId = (name) => scanned.find((file) => file.name === name).id;
+    service.saveMediaAnalysis({
+      fileId: fileId(files[0]),
+      analysis: {
+        type: 'video', embedding: { model },
+        keyframes: [{ timestamp_s: 1, embedding: { vector: [0, 1, 0] } }, { timestamp_s: 17, embedding: { vector: [1, 0, 0] } }],
+        tags: { items: [{ name: '海滩', score: 0.9 }, { name: '日落', score: 0.8 }] },
+      },
+    });
+    for (const [name, vector] of [[files[2], [0.9, 0.43589, 0]], [files[3], [0.1, 0.994987, 0]]]) {
+      service.saveMediaAnalysis({ fileId: fileId(name), analysis: { type: 'image', embedding: { model, vector } } });
+    }
+    await service.editMediaTags('rename', '海滩', '海边');
+    const search = (query, mediaType, match, limit) => service.searchCatalog({ query, mediaType, match, limit, nodeId: 'travel' });
+    const hit = (result) => result.files.map(({ name, matches }) => [name, matches]);
+    const mixed = await search('海边');
+    assert.deepEqual(hit(mixed), [
+      [files[0], ['filename', 'tag', 'visual']], [files[1], ['filename']], [files[2], ['visual']],
+    ]);
+    assert.equal(mixed.files[0].timestampS, 17);
+    assert.deepEqual(hit(await search('海边', null, 'filename')), [hit(mixed)[0], hit(mixed)[1]]);
+    assert.deepEqual(hit(await search('海边', null, 'tag')), [hit(mixed)[0]]);
+    assert.deepEqual(hit(await search('海边', 'image', 'visual', 1)), [hit(mixed)[2]]);
+    assert.deepEqual(hit(await search('海边', 'other', 'visual')), []);
+    assert.deepEqual(hit(await search('旅行', null, 'path', 1)), [[files[1], ['path']]]);
+    const exact = await search('海边.txt');
+    assert.deepEqual(hit(exact), [[files[1], ['filename']]]);
+    assert.deepEqual(exact.coverage, { totalNodes: 1, fileNodes: 1, visualNodes: 0, visualUnavailable: true });
+    const other = await search('海边', 'other');
+    assert.deepEqual(hit(other), [[files[1], ['filename']]]);
+    assert.equal(other.coverage.visualNodes, 0);
+    assert.equal(other.coverage.visualUnavailable, false);
+    assert.deepEqual(hit(await search('旅行记录 / 海边.txt', 'other')), [[files[1], ['path']]]);
+    assert.deepEqual(hit(await search('海滩')), []);
+    await service.editMediaTags('rename', '海边', '退潮');
+    assert.deepEqual(hit(await search('退潮')), [[files[0], ['tag']]]);
+    await service.editMediaTags('delete', '日落');
+    assert.deepEqual(hit(await search('日落')), []);
+    assert.deepEqual(hit(await search('古代城墙')), []);
   });
 });
 
@@ -769,6 +1783,7 @@ test('media tags combine nodes and keep edits through another analysis and a dat
   await withService(async ({ database, root, service }) => {
     const model = 'chinese-clip-vit-b16-int8';
     const files = [];
+    const counts = (result) => Object.fromEntries(result.tags.map(({ name, fileCount }) => [name, fileCount]));
     const analyze = (instance, fileId, modelId = model) => instance.saveMediaAnalysis({
       fileId,
       analysis: {
@@ -778,6 +1793,10 @@ test('media tags combine nodes and keep edits through another analysis and a dat
       },
     });
     try {
+      const builtIn = counts(await service.listMediaTags());
+      assert.equal(Object.keys(builtIn).length, 94);
+      assert.equal(builtIn['旅行'], 0);
+      assert.ok(Object.values(builtIn).every((count) => count === 0));
       for (const nodeId of ['a', 'b']) {
         const folder = join(root, nodeId);
         await mkdir(folder);
@@ -789,17 +1808,41 @@ test('media tags combine nodes and keep edits through another analysis and a dat
         analyze(service, file.id);
       }
       analyze(service, files[0], 'chinese-clip-vit-b16-fp32');
-      const counts = (result) => Object.fromEntries(result.tags.map(({ name, fileCount }) => [name, fileCount]));
-      assert.deepEqual(counts(await service.listMediaTags()), { 海滩: 2, 夕阳: 2 });
-      assert.deepEqual(counts(await service.editMediaTags('create', ' 旅行 ')), { 海滩: 2, 夕阳: 2, 旅行: 0 });
+      const analyzed = { ...builtIn, 海滩: 2, 夕阳: 2 };
+      assert.deepEqual(counts(await service.listMediaTags()), analyzed);
+      const custom = { ...analyzed, 家庭旅行: 0 };
+      assert.deepEqual(counts(await service.editMediaTags('create', ' 家庭旅行 ')), custom);
       await assert.rejects(service.editMediaTags('create', '旅行'), { code: 'MEDIA_TAG_EXISTS' });
       await assert.rejects(service.editMediaTags('create', ''), { code: 'INVALID_MEDIA_TAG' });
       await assert.rejects(service.editMediaTags('rename', '海滩', '旅行'), { code: 'MEDIA_TAG_EXISTS' });
-      assert.deepEqual(counts(await service.editMediaTags('rename', '海滩', '海边')), { 海边: 2, 夕阳: 2, 旅行: 0 });
-      assert.deepEqual(counts(await service.editMediaTags('delete', '夕阳')), { 海边: 2, 旅行: 0 });
+      const renamed = { ...custom, 海边: 2 };
+      delete renamed['海滩'];
+      assert.deepEqual(counts(await service.editMediaTags('rename', '海滩', '海边')), renamed);
+      const edited = { ...renamed, 旅途: 0 };
+      delete edited['夕阳'];
+      delete edited['旅行'];
+      delete edited['猫'];
+      await service.editMediaTags('rename', '旅行', '旅途');
+      await service.editMediaTags('delete', '猫');
+      assert.deepEqual(counts(await service.editMediaTags('delete', '夕阳')), edited);
       await assert.rejects(service.editMediaTags('delete', '夕阳'), { code: 'MEDIA_TAG_NOT_FOUND' });
       analyze(service, files[0]);
       assert.deepEqual(service.getNodeDatabase('a').files[0].index.tags.map(({ name }) => name), ['海边']);
+      const catalog = await service.browseCatalog({ offset: 0, limit: 10 });
+      assert.deepEqual(
+        catalog.files.map(({ nodeId, clipVectors, tags }) => [nodeId, clipVectors, tags]),
+        [['a', 2, ['海边']], ['b', 1, ['海边']]],
+      );
+      for (const offset of [0, 1]) {
+        const category = await service.browseCatalog({ tag: '海边', offset, limit: 1 });
+        assert.equal(category.total, 2);
+        assert.deepEqual(category.files.map(({ id, tags }) => [id, tags]), [[files[offset], ['海边']]]);
+      }
+      for (const tag of ['海滩', '海', '夕阳', '家庭旅行']) {
+        const category = await service.browseCatalog({ tag, offset: 0, limit: 10 });
+        assert.equal(category.total, 0);
+        assert.deepEqual(category.files, []);
+      }
       assert.equal(service.searchMedia({ modelId: model, text: '海边' }).length, 2);
       assert.equal(service.searchMedia({ modelId: model, text: '海滩' }).length, 0);
       assert.equal(service.searchMedia({ modelId: model, vector: [1, 0] }).length, 2);
@@ -808,7 +1851,7 @@ test('media tags combine nodes and keep edits through another analysis and a dat
       const repository = await CalculateRepository.open(database);
       const reopened = new CalculateService(repository);
       try {
-        assert.deepEqual(counts(await reopened.listMediaTags()), { 海边: 2, 旅行: 0 });
+        assert.deepEqual(counts(await reopened.listMediaTags()), edited);
       } finally {
         reopened.closeNodeIndexes();
         repository.close();

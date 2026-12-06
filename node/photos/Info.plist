@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>local.cubby.photos</string>
+  <key>CFBundleExecutable</key><string>CubbyPhotos</string>
+  <key>CFBundleName</key><string>影格系统图库</string>
+  <key>CFBundleDisplayName</key><string>影格系统图库</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+  <key>NSPhotoLibraryUsageDescription</key><string>影格需要读取照片和视频，以建立清单、显示预览和分析媒体。影格不会修改图库。</string>
+</dict>
+</plist>

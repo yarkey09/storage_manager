@@ -227,6 +227,24 @@ test('上传后可 stat / verify / download，并校验下载 MD5', async () => 
   });
 });
 
+test('媒体预览只请求指定的字节范围并验证文件路径', async () => {
+  await withLab(async ({ dir, mock, provider }) => {
+    await authorize(provider);
+    const content = Buffer.from('preview sample bytes');
+    const local = join(dir, 'clip.mp4');
+    await writeFile(local, content);
+    mock.state.remoteMd5 = md5(content);
+    mock.state.fileContent = content;
+    const { fsId, remotePath } = await provider.upload(local);
+    const { response, size } = await provider.openMedia(fsId, { expectedPath: remotePath, range: 'bytes=8-13' });
+    assert.equal(size, content.length);
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('content-range'), `bytes 8-13/${size}`);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), content.subarray(8, 14));
+    await assert.rejects(provider.openMedia(fsId, { expectedPath: '/apps/demo/other.mp4' }), { code: ERROR_CODES.NOT_FOUND });
+  });
+});
+
 test('下载远端 MD5 不一致时删除临时文件并报错', async () => {
   await withLab(async ({ dir, mock, provider }) => {
     await authorize(provider);

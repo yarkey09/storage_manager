@@ -196,6 +196,22 @@ export async function startMockBaidu() {
         const file = [...state.files.values()].find((item) => item.fsId === download[1]);
         if (!file) return sendJson(res, 404, { error: 'not_found' });
         const content = state.fileContent || Buffer.alloc(file.size, 0x61);
+        const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+        if (range) {
+          const start = Number(range[1]);
+          const end = range[2] ? Math.min(Number(range[2]), content.length - 1) : content.length - 1;
+          if (start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${content.length}` }).end();
+            return undefined;
+          }
+          res.writeHead(206, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Range': `bytes ${start}-${end}/${content.length}`,
+            'Content-Length': end - start + 1,
+          });
+          res.end(content.subarray(start, end + 1));
+          return undefined;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': content.length,

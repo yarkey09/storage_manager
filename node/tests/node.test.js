@@ -21,7 +21,7 @@ async function withTemp(run) {
 
 test('default registry creates known node types and rejects unknown types', () => {
   const registry = createDefaultRegistry();
-  assert.deepEqual(registry.types(), ['baidu', 'folder']);
+  assert.deepEqual(registry.types(), ['baidu', 'folder', 'photos']);
   const node = registry.create({
     id: 'inbox-1',
     type: 'folder',

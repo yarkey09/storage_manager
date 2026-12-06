@@ -77,21 +77,26 @@ export class FolderNode extends IoNode {
     }
   }
 
-  async list(path = '') {
+  async list(path = '', options) {
     this.assertCapability('list');
     const absolute = await this.#resolveExisting(path);
     const entries = await readdir(absolute, { withFileTypes: true });
-    const result = await Promise.all(entries.map(async (entry) => {
-      const child = join(absolute, entry.name);
-      const info = await lstat(child);
-      return mapEntry({
-        name: entry.name,
-        path: this.#toNodePath(child),
-      }, info);
-    }));
-    return result.sort((a, b) =>
-      Number(b.kind === 'directory') - Number(a.kind === 'directory')
-      || a.name.localeCompare(b.name));
+    const ordered = (options?.exclude ? entries.filter(({ name }) => name !== options.exclude) : entries)
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory())
+        || a.name.localeCompare(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const readPage = async (start, limit) => {
+      const selected = ordered.slice(start, start + limit);
+      const result = [];
+      for (let offset = 0; offset < selected.length; offset += 80) {
+        result.push(...await Promise.all(selected.slice(offset, offset + 80).map(async (entry) => {
+          const child = join(absolute, entry.name);
+          return mapEntry({ name: entry.name, path: this.#toNodePath(child) }, await lstat(child));
+        })));
+      }
+      return { entries: result, hasMore: start + result.length < ordered.length };
+    };
+    if (!options) return (await readPage(0, ordered.length)).entries;
+    return { ...await readPage(options.start, options.limit), readPage };
   }
 
   async stat(path = '') {

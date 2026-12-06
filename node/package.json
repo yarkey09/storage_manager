@@ -6,7 +6,7 @@
   "description": "Cubby storage node adapters and interactive debug demo",
   "scripts": {
     "start": "node debug/server.mjs",
-    "check": "node --check index.js && node --check debug/server.mjs && node --check debug/io-node-debug.js && npm --prefix baidu/provider run check",
+    "check": "node --check index.js && node --check photos/index.js && node --check debug/server.mjs && node --check debug/io-node-debug.js && npm --prefix baidu/provider run check",
     "test": "node --test tests/node.test.js baidu/provider/test/"
   },
   "engines": {

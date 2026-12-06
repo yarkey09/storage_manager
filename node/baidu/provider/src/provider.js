@@ -314,7 +314,7 @@ export class BaiduProvider {
     return { user, quota };
   }
 
-  async list(dir = null, { start = 0, limit = 200 } = {}) {
+  async list(dir = null, { start = 0, limit = 200, signal } = {}) {
     const config = await this.#config();
     const root = configuredRoot(config, this.rootPath);
     const remoteDir = normalizeRemotePath(dir ?? root, root);
@@ -331,7 +331,7 @@ export class BaiduProvider {
         web: 1,
         folder: 0,
         showempty: 0,
-      });
+      }, { signal });
 
     let data;
     try {
@@ -378,7 +378,7 @@ export class BaiduProvider {
     return { path: remotePath, root, ...data };
   }
 
-  async stat(remotePath) {
+  async stat(remotePath, { signal } = {}) {
     const config = await this.#config();
     const root = configuredRoot(config, this.rootPath);
     const path = normalizeRemotePath(remotePath, root);
@@ -389,7 +389,7 @@ export class BaiduProvider {
     let start = 0;
     let previousPage;
     while (true) {
-      const { list, hasMore } = await this.list(parent, { start, limit });
+      const { list, hasMore } = await this.list(parent, { start, limit, signal });
       const signature = JSON.stringify(list.map((item) => [item.fs_id, item.path]));
       if (signature === previousPage || (!list.length && hasMore)) {
         throw new BaiduError(ERROR_CODES.BAD_RESPONSE, '百度目录分页未推进');
@@ -658,19 +658,11 @@ export class BaiduProvider {
     };
   }
 
-  /**
-   * 恢复流程用的下载能力。先写临时文件并校验，通过后再原子改名，避免坏副本覆盖目标。
-   */
-  async download(fsId, destination, { verify = true, signal } = {}) {
+  async #downloadResponse(fsId, { expectedPath, range, signal } = {}) {
     const id = Number(fsId);
     if (!Number.isInteger(id) || id <= 0) {
       throw new BaiduError(ERROR_CODES.INVALID_PATH, '文件 ID 无效');
     }
-    const dest = String(destination ?? '');
-    if (!dest) {
-      throw new BaiduError(ERROR_CODES.DOWNLOAD_FAILED, '下载目标路径不能为空');
-    }
-
     const config = await this.#config();
     const root = configuredRoot(config, this.rootPath);
     const { token } = await this.#accessToken();
@@ -685,16 +677,38 @@ export class BaiduProvider {
       throw new BaiduError(ERROR_CODES.NOT_FOUND, '远端文件不存在', { details: { fsId: id } });
     }
     const remotePath = normalizeRemotePath(entry.path, root);
+    if (expectedPath != null && remotePath !== normalizeRemotePath(expectedPath, root)) {
+      throw new BaiduError(ERROR_CODES.NOT_FOUND, '网盘文件位置已改变');
+    }
     if (!entry.dlink) {
       throw new BaiduError(ERROR_CODES.DOWNLOAD_FAILED, '百度未返回下载地址');
     }
     const dlink = new URL(entry.dlink);
     if (!dlink.searchParams.has('access_token')) dlink.searchParams.set('access_token', token);
 
-    const response = await this.http.requestRaw(dlink, { signal });
+    const response = await this.http.requestRaw(dlink, {
+      signal, headers: range ? { Range: range, 'Accept-Encoding': 'identity' } : {},
+    });
     if (!response.body) {
       throw new BaiduError(ERROR_CODES.DOWNLOAD_FAILED, '下载响应为空');
     }
+    return { response, entry, remotePath };
+  }
+
+  async openMedia(fsId, options) {
+    const { response, entry } = await this.#downloadResponse(fsId, options);
+    return { response, size: entry.size == null ? null : Number(entry.size) };
+  }
+
+  /**
+   * 恢复流程用的下载能力。先写临时文件并校验，通过后再原子改名，避免坏副本覆盖目标。
+   */
+  async download(fsId, destination, { verify = true, signal } = {}) {
+    const dest = String(destination ?? '');
+    if (!dest) {
+      throw new BaiduError(ERROR_CODES.DOWNLOAD_FAILED, '下载目标路径不能为空');
+    }
+    const { response, entry, remotePath } = await this.#downloadResponse(fsId, { signal });
 
     await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
     const temp = `${dest}.part-${randomBytes(6).toString('hex')}`;

@@ -1,5 +1,7 @@
 # Calculate
 
+目录库、拓扑和迁移规则见[每目录一库设计](../docs/directory-database-design.md)。
+
 `calculate/` 是 Cubby 的有状态编排服务。`node/` 和 `algo/` 只提供能力，
 Calculate 持有控制面状态，并调用这些能力更新各节点自己的数据库。
 
@@ -7,11 +9,11 @@ Calculate 持有控制面状态，并调用这些能力更新各节点自己的�
 
 - 持久化节点图、节点私有配置和修订号。
 - 调用 Node 能力盘点文件并更新节点自身的文件数据库。
-- 保存、调度和跟踪节点间同步任务。
+- 跟踪文件扫描、查重、媒体分析、网盘数据库读写及节点间传输草稿。
 - 按内容指纹发现跨节点重复文件。
 - 将 Algo 返回的图片/视频标签和向量写入对应节点数据库，并提供聚合搜索。
 
-节点图、私有配置、百度授权和同步任务默认保存在
+节点图、私有配置、百度授权和后台任务默认保存在
 `calculate/.data/calculate.sqlite`。可通过 `CALCULATE_DATABASE` 指定其他路径。
 
 文件清单、MD5/SHA-256、CLIP embedding 和标签由每个节点自行持有：
@@ -19,8 +21,8 @@ Calculate 持有控制面状态，并调用这些能力更新各节点自己的�
 - 文件夹或移动硬盘节点：默认使用 `<节点根目录>/.cubby/node.sqlite`；若目录可读但不能写入索引，则使用 Cubby 本机索引缓存，仍可扫描并分析源文件。
 - 百度节点：`<授权根目录>/.cubby/node.sqlite`
 
-本地节点直接打开数据库。远端节点先下载到控制面的缓存目录，更新完成并关闭
-SQLite 后再覆盖回传。扫描会忽略 `.cubby`；重新挂载节点时会读取数据库内保存的
+本地节点直接打开数据库。远端节点在控制面的缓存目录更新 SQLite，数据全部就绪后
+才生成快照覆盖回传。扫描会忽略 `.cubby`；重新挂载节点时会读取数据库内保存的
 节点 ID，并复用未变化文件的计算结果。旧中央库中的索引会在节点数据库首次可写时
 完整迁移，远端上传成功前不会删除中央旧数据。
 
@@ -42,16 +44,22 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 
 - `GET|PUT|DELETE /api/graph`
 - `GET /api/graph/topology`
+- `GET /api/graph/directories`：读取各存储节点已发现的目录层级与读取状态，不触发扫描。
 - `GET|PATCH|DELETE /api/graph/nodes/:id`
-- `POST /api/graph/edges`：在同一个事务中创建连线和一条同步任务草稿，返回 `edge`、`task` 和 `revision`。草稿不会自动执行。已有连线升级后补齐任务；若有多个历史任务，连线保留最新的一条，其余仍可在任务列表查看。
+- `POST /api/graph/edges`：在同一个事务中创建连线和一条传输任务草稿，返回 `edge`、`task` 和 `revision`。草稿不会自动执行。已有连线升级后补齐任务；若有多个历史任务，连线保留最新的一条，其余仍可在任务列表查看。
+- `GET /api/background-tasks`：返回进行中的后台操作、最近 300 条已结束的操作和节点间传输任务。服务重启时把上次未完成的后台操作标记为中断。
 - `GET|PATCH|DELETE /api/graph/edges/:id`：删线时把任务从连线解绑，未完成的任务标记为已取消；删除节点时移除引用该节点的任务记录。
 - `GET|PUT /api/nodes/:id/config`
+- `GET /api/nodes/:id/content?start=0&limit=80`：只读一页，返回 `nextStart`，为 `null` 时表示末页。对 `start=0` 使用 `POST` 会先返回首屏，并在后台复用首批数据完成清单与拓扑更新；本地缺失的 MD5 随后补齐，不启动媒体分析或网盘回传。首屏返回 `cached: true` 时，后续页带 `cached=1` 继续读取同一份本机清单。
+- `POST /api/nodes/:id/content-index`：传入本页文件 `paths`，返回本页的指纹和分析结果以及所属清单的汇总。
 - `POST /api/nodes`（验证访问后原子创建节点）
+- `POST /api/nodes/:id/directories`：后台发现或重新读取子目录；不计算指纹、不分析媒体、不回传数据库。
 - `GET|POST /api/baidu/connections`
 - `GET|DELETE /api/baidu/connections/:id`
 - `POST /api/baidu/connections/:id/begin-auth`
 - `GET /api/baidu/oauth/callback`
 - `POST /api/system/select-folder`（打开 macOS 访达选择器）
+- `GET /api/system/volumes`（列出 macOS 已挂载的存储卷及其关联节点）
 - `GET /api/nodes/:id/status`
 - `GET /api/nodes/:id/content`
 - `GET|PUT /api/nodes/:id/database`
@@ -62,8 +70,11 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 - `GET /api/catalog`（现有节点索引的合并清单、分页、筛选和节点覆盖情况）
 - `POST /api/catalog/search`（中文查询转为 CLIP 文本向量，按同模型的图片/视频向量排序）
 - `GET /api/catalog/files/:fileId/thumbnail`（列表用缩略图）
-- `GET /api/duplicates`
-- `POST /api/duplicates/refresh`
+- `GET /api/duplicates/nodes`：读取可用于查重的存储节点，不启动检查。
+- `POST /api/duplicates/pages/refresh`：手动检查并返回第一页；指定 `?nodeId=…` 时只比对该节点的文件。
+- `GET /api/duplicates/pages?nodeId=…`：读取该范围缓存的结果第一页。使用 `snapshot=…&offset=…` 翻阅结果页，`mediaType=image|video|other` 筛选重复组，`group=…` 翻阅组内副本。读取缓存不会启动检查。
+- `POST /api/duplicates/keep-base`：确认后清理一组本地重复文件。提交 `confirmed: true`、`snapshotId`、`groupId`、`baseId`、`copyCount` 和当前结果页的 `offset`。后端按整组校验并删除副本，返回保留下来的结果页与已删除、未删除数量。
+- `GET /api/cleanup?category=quality|screenshots|large`：从现有文件清单筛选清理候选，可按节点和最小字节数过滤。
 - `GET|POST /api/sync-tasks`
 - `PATCH /api/sync-tasks/:id`
 - `POST /api/media/index`
@@ -74,17 +85,24 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 `POST /api/graph/nodes` 不允许绕过访问验证直接创建节点。
 新节点的名称和 ID 由服务端生成。文件夹节点使用目录名和规范绝对路径的哈希，
 已有节点数据库时沿用其中的身份；百度节点使用目录名及授权连接与目录路径派生的 ID。
+新建节点后会在后台逐层读取子目录。拓扑用目录层级线显示这些子节点，
+它们共享原存储节点的访问范围。目录发现会在后台建立各目录的清单，并报告已完成和已发现的目录数。
 创建后可通过 `PATCH /api/graph/nodes/:id` 修改名称和 ID；连线、任务和索引会沿用。
 节点数据库包含文件清单、MD5/SHA-256 指纹、CLIP embedding 模型与向量统计、
 分类标签；`POST /api/media/index` 只接受 CLIP 模型结果，也可直接传入
 `vision_clip analyze --with-vector` 的 `analysis` 输出。
 
-「创建文件索引」只扫描目录并写入 SQLite。百度网盘目录逐页读取，直接使用列表返回的 MD5，不拉取媒体原件。
-全局文件读取已有节点索引；百度节点有本机缓存时直接使用，没有缓存时尝试加载远端 SQLite 快照。浏览和搜索不会自动启动扫描或媒体分析。
-「分析图片」和「分析视频」分别手动启动。百度网盘图片优先取服务端返回的 850×580 档预览，必要时尝试更小的档位；预览失效会刷新目录链接，取不到时记录失败，不下载图片原件。视频仍逐个下载并抽帧。
+「智能分类」使用与 CLIP 相同的内置词表，未关联文件的类别也会以 0 显示。选中类别可跨节点浏览关联文件。新建、改名和删除只作用于分类的管理结果，不改变 CLIP 的候选词。
+
+服务启动或新建、重新启用存储节点时，后台逐目录写入直属文件清单与可用的 MD5，文件数随结果更新。百度网盘复用分页列表返回的 MD5，不拉取媒体原件；本地未变更的文件复用已有指纹。可手动重新扫描指定目录或重试失败项。
+全局搜索合并文件名与路径、媒体标签、CLIP 向量的排名；精确文件名优先，CLIP 不可用时仍可按名称、路径和标签检索。百度节点有本机缓存时直接使用，没有缓存时尝试加载远端 SQLite 快照。浏览和搜索不会自动启动扫描或媒体分析。
+「分析图片」和「分析视频」分别手动启动，只处理节点根目录直属的图片或视频。子目录仍可浏览、扫描文件清单和记录 MD5；以前保存的媒体分析结果仍保留。百度网盘图片优先取服务端返回的 850×580 档预览，必要时尝试更小的档位；预览失效会刷新目录链接，取不到时记录失败，不下载图片原件。视频仍逐个下载并抽帧。
 成功的结果随处理写入本机 SQLite；单文件失败可以重试，服务中断后可继续补齐。
-文件索引完成或媒体分析结束后，Cubby 将 SQLite 快照回传授权目录下的 `.cubby/node.sqlite`；
-回传失败时保留本机结果，界面提供单独的回传操作。
+只有包含 CLIP 与标签分析结果的节点数据库才回传。回传前，目录的直属文件清单和 MD5 必须齐全，所有直属图片与视频必须完成分析。分析成功但没有匹配标签的文件也算完成。只有清单和 MD5 的数据库、以及尚未分析完的数据库保存在本机。自动盘点先扫完目录，再回传符合条件且有变化的数据库；手动回传遵守相同条件。
+首次读取该目录时，如果网盘已有这份快照，Cubby 会还原文件清单、MD5、CLIP 向量和媒体标签，即使是在新设备或使用新的授权连接。
+读取快照不需要下载媒体原件或安装 CLIP。以后手动启动分析时，会跳过已有结果的文件；重新扫描发现文件变更后，只清除对应文件的旧结果。
+如果大小一致，但百度返回的 MD5 与本机副本不一致，Cubby 会下载这份数据库并比对实际内容。
+回传失败时保留本机结果，界面会显示失败步骤和可用的错误码，并可单独重试回传。
 
 ## 百度目录授权配置
 
@@ -97,6 +115,8 @@ BAIDU_OAUTH_REDIRECT_URI=https://state.example.com/api/baidu/oauth/callback
 AppKey 和 SecretKey 由用户在新建授权连接时成对填写，服务端将它们保存在该连接
 的私有配置中，重新授权时继续使用该连接的凭据。也可通过 `BAIDU_APP_KEY` 和
 `BAIDU_SECRET_KEY` 配置可选的默认凭据，两项均未填写时才会使用它们。
+可用 `BAIDU_APP_NAME` 设置默认应用在百度开放平台的名称。自有应用在新建授权时填写名称，
+已有连接可在授权页补填应用名称，无需重新授权。
 
 `BAIDU_OAUTH_REDIRECT_URI` 必须是公共 HTTPS 地址，路径固定为
 `/api/baidu/oauth/callback`，并与百度开放平台后台完全一致。本地 `127.0.0.1`

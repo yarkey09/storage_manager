@@ -1,5 +1,5 @@
 export type NodeRole = 'source' | 'sink' | 'both';
-export type NodeType = 'folder' | 'baidu';
+export type NodeType = 'folder' | 'baidu' | 'photos';
 export type MediaTag = { name: string; fileCount: number };
 export type MediaTagList = { tags: MediaTag[]; unavailableNodes: number };
 
@@ -35,6 +35,33 @@ export interface GraphSnapshot {
   edges: GraphEdge[];
 }
 
+export type DirectoryEntry = {
+  id: string;
+  location: string;
+  name: string;
+  path: string;
+  parentPath: string;
+  label?: string;
+  role?: NodeRole;
+  enabled?: boolean;
+  indexStats?: NodeStatus['indexStats'];
+};
+export type DirectoryTopology = {
+  state: 'running' | 'ready' | 'partial' | 'error';
+  entries: DirectoryEntry[];
+  error: string | null;
+  rootIndexStats?: NodeStatus['indexStats'];
+  inventoryErrors?: Record<string, string>;
+  inventoryProgress?: {
+    phase: 'queued' | 'checking' | 'listing' | 'saving' | 'publishing' | 'done';
+    path: string;
+    discovered: number;
+    completed: number;
+    listedFiles: number;
+    publishStep?: string;
+  };
+};
+
 export interface NodeStatus {
   id: string;
   type: NodeType;
@@ -42,8 +69,9 @@ export interface NodeStatus {
   role: NodeRole;
   state: string;
   root?: string;
-  indexStats?: { files: number; bytes: number } | null;
+  indexStats?: { files: number; bytes: number; fingerprintedFiles: number; imageFiles: number; videoFiles: number; mediaFiles: number; mediaBytes: number; analyzedFiles: number } | null;
   authorized?: boolean;
+  authorization?: 'notDetermined' | 'restricted' | 'denied';
   authorizedPaths?: string[];
   configured?: boolean;
   capabilities?: Record<string, boolean>;
@@ -53,6 +81,7 @@ export interface NodeStatus {
 export interface BaiduConnection {
   id: string;
   name: string;
+  appName: string | null;
   state: 'configured' | 'authorizing' | 'authorized' | 'expired' | 'error';
   appKeyHint: string;
   redirectUri: string;
@@ -62,6 +91,26 @@ export interface BaiduConnection {
   hasRefreshToken: boolean;
   requiresNewAuthorization: boolean;
   authError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type StorageBinding = Pick<GraphNode, 'id' | 'name'> & { path: string };
+export type BaiduConnectionEntry = BaiduConnection & { nodes: StorageBinding[] };
+export type MountedVolume = { name: string; path: string; nodes: StorageBinding[] };
+
+export interface BackgroundTask {
+  id: string;
+  type: 'cloud_inventory' | 'inventory' | 'duplicates' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
+  state: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'interrupted' | 'cancelled' | 'draft';
+  nodeId: string | null;
+  nodeName: string | null;
+  targetNodeId?: string;
+  mediaType?: 'image' | 'video';
+  phase: string | null;
+  current: string | null;
+  progress: { done: number; total: number | null; unit: string } | null;
+  error: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -96,22 +145,61 @@ export interface FileEntry {
 }
 
 export type CatalogMediaType = 'image' | 'video' | 'other';
+export type CatalogMatch = 'filename' | 'path' | 'tag' | 'visual';
 
 export interface CatalogFile {
   id: string;
   nodeId: string;
+  nodePath: string;
+  sourceType?: 'photos' | 'baidu';
   path: string;
   name: string;
   size: number;
   modifiedAt: string | null;
   mediaType: 'image' | 'video' | null;
+  clipVectors: number;
+  clipModels: string[];
+  tags: string[];
   timestampS?: number;
+  matches?: CatalogMatch[];
+}
+
+export interface CatalogSearchResult {
+  files: CatalogFile[];
+  coverage: {
+    totalNodes: number;
+    fileNodes: number;
+    visualNodes: number;
+    visualUnavailable: boolean;
+  };
 }
 
 export interface CatalogPage {
   files: CatalogFile[];
   total: number;
   nodes: { id: string; name: string; status: 'indexed' | 'unindexed' | 'unavailable' }[];
+}
+
+export type CleanupCategory = 'quality' | 'screenshots' | 'large';
+
+export interface CleanupDeleteTarget {
+  id: string;
+  nodeId: string;
+  name: string;
+  path: string;
+  deleteVersion: string;
+  deleteUnavailable: string | null;
+}
+
+export interface CleanupFile extends CatalogFile, CleanupDeleteTarget {
+  reason: 'size' | 'resolution' | 'filename' | 'tag';
+  width?: number;
+  height?: number;
+}
+
+export interface CleanupPage extends CatalogPage {
+  files: CleanupFile[];
+  nodes: (CatalogPage['nodes'][number] & { nodePath?: string })[];
 }
 
 export interface NodeContentEntry {
@@ -130,16 +218,32 @@ export interface NodeContent {
   nodeId: string;
   root: string;
   path: string;
-  hasMore: boolean;
+  start: number;
+  nextStart: number | null;
+  cached?: boolean;
   entries: NodeContentEntry[];
+  inventoryNodeId: string;
+  inventoryTaskId?: string;
+  inventory?: NodeDatabase;
+  inventoryError?: string;
 }
 
 export interface NodeDatabase {
   nodeId: string;
   exists: boolean;
+  indexStats: NodeStatus['indexStats'];
   scanId: string | null;
   updatedAt: string | null;
+  pendingMediaTypes?: AnalysisMediaType[];
   cloudSync: 'pending' | 'error' | null;
+  cloudSyncReadiness: 'inventory' | 'md5' | 'media' | 'ready' | null;
+  cloudSyncError: {
+    step: string;
+    message: string;
+    code: string | null;
+    errno: number | null;
+    httpStatus: number | null;
+  } | null;
   summary: {
     entries: number;
     files: number;
@@ -161,6 +265,7 @@ export interface NodeDatabase {
     files: number;
   }>;
   files: Array<FileEntry & {
+    analysisEligible: boolean;
     index: {
       clipModels: string[];
       clipVectors: number;
@@ -187,12 +292,43 @@ export interface MediaAnalysisStatus {
   error: string | null;
 }
 
+export interface DuplicateCheckResult {
+  snapshotId: string;
+  mediaType: CatalogMediaType | null;
+  nodeId: string | null;
+  checkedAt: string;
+  groups: DuplicateGroup[];
+  checkedCount: number;
+  totalGroups: number;
+  totalFiles: number;
+  reclaimable: number;
+  offset: number;
+  pageSize: number;
+  groupPageSize: number;
+}
+
+export interface DuplicateNode {
+  id: string;
+  name: string;
+  nodePath: string;
+}
+
 export interface DuplicateGroup {
   id: string;
   algorithm: string;
   digest: string;
   size: number;
-  files: FileEntry[];
+  totalFiles: number;
+  offset: number;
+  cleanupUnavailable: string | null;
+  files: (CleanupDeleteTarget & Pick<FileEntry, 'modifiedAt' | 'mediaType' | 'indexedAt'> & { nodeName: string | null })[];
+}
+
+export interface DuplicateCleanupResult {
+  deletedCount: number;
+  remainingCount: number;
+  stopped: { nodeName: string | null; path: string; message: string } | null;
+  page: DuplicateCheckResult;
 }
 
 export interface MediaResult {

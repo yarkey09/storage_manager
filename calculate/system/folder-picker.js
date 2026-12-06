@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
-import { basename, parse } from 'node:path';
+import { readdir, realpath, stat } from 'node:fs/promises';
+import { basename, join, parse } from 'node:path';
 
 export async function folderIdentity(inputPath) {
   const root = await realpath(String(inputPath || '').trim());
@@ -12,6 +12,23 @@ export async function folderIdentity(inputPath) {
     name: basename(root) || parse(root).root,
     path: root,
   };
+}
+
+export async function listMountedVolumes() {
+  if (process.platform !== 'darwin') return { supported: false, volumes: [] };
+  const root = '/Volumes';
+  const [entries, parent] = await Promise.all([readdir(root, { withFileTypes: true }), stat(root)]);
+  const candidates = await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async ({ name }) => {
+    const path = join(root, name);
+    try {
+      const info = await stat(path);
+      return info.isDirectory() && info.dev !== parent.dev ? { name, path } : null;
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+      throw error;
+    }
+  }));
+  return { supported: true, volumes: candidates.filter(Boolean).sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
 export function selectFolder({ execFileImpl = execFile } = {}) {

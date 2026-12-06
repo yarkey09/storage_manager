@@ -3,8 +3,10 @@ import {
   BackgroundVariant,
   BaseEdge,
   Controls,
+  ControlButton,
   EdgeLabelRenderer,
   getBezierPath,
+  getViewportForBounds,
   Handle,
   MarkerType,
   Position,
@@ -15,28 +17,39 @@ import {
   type Node,
   type NodeChange,
   type NodeProps,
+  type ReactFlowInstance,
   type XYPosition,
 } from '@xyflow/react';
 import {
+  Activity,
   AlertCircle,
   ArrowRight,
   Check,
   ChevronLeft,
   ChevronRight,
   CirclePlus,
+  Clock3,
   Copy,
+  Crosshair,
   Database,
+  Expand,
   File,
   FileImage,
   Film,
   Folder,
+  Images,
   GitBranch,
   HardDrive,
+  KeyRound,
+  LayoutGrid,
   Layers3,
   LoaderCircle,
+  ListCollapse,
   Menu,
+  Minus,
   Network,
   Play,
+  Plus,
   RefreshCw,
   Search,
   Server,
@@ -47,6 +60,7 @@ import {
 } from 'lucide-react';
 import {
   FormEvent,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -54,18 +68,30 @@ import {
   useRef,
   useState,
 } from 'react';
-import { api, nodeThumbnailUrl } from './api';
-import { CatalogWorkspace } from './CatalogWorkspace';
+import { api, ApiRequestError, catalogThumbnailUrl, nodeThumbnailUrl } from './api';
+import { AuthorizationWorkspace } from './AuthorizationWorkspace';
+import { CatalogWorkspace, FileDetails } from './CatalogWorkspace';
+import { CleanupDeleteButton, CleanupDeleteDialog, CleanupWorkspace, type CleanupTab } from './CleanupWorkspace';
+import { WorkspacePagination, WorkspaceState } from './workspace-ui';
+import { GraphNodeSearch } from './GraphNodeSearch';
 import { MediaTagsWorkspace } from './MediaTagsWorkspace';
 import baiduNetdiskLogo from './assets/baidu-netdisk.png';
 import type {
   BaiduConnection,
+  BackgroundTask,
+  CatalogFile,
+  DirectoryEntry,
+  DirectoryTopology,
+  DuplicateCheckResult,
+  CatalogMediaType,
   DuplicateGroup,
+  DuplicateNode,
   GraphEdge,
   GraphNode,
   GraphSnapshot,
   MediaAnalyses,
   MediaAnalysisStatus,
+  MountedVolume,
   NodeContent,
   NodeContentEntry,
   NodeDatabase,
@@ -75,12 +101,21 @@ import type {
   SyncTask,
 } from './types';
 
-type ViewId = 'graph' | 'sync' | 'duplicates' | 'files' | 'tags';
+type ViewId = 'graph' | 'tasks' | 'cleanup' | 'files' | 'tags' | 'authorization';
+const TASK_FILTERS = [['all', '全部'], ['active', '进行中'], ['completed', '已完成'], ['issues', '有异常'], ['draft', '草稿']] as const;
+type TaskFilter = typeof TASK_FILTERS[number][0];
+
+function matchesTaskFilter(task: BackgroundTask, filter: TaskFilter) {
+  if (filter === 'all') return true;
+  if (filter === 'active') return task.type !== 'transfer' && ['running', 'pending'].includes(task.state);
+  if (filter === 'issues') return ['failed', 'partial', 'interrupted'].includes(task.state);
+  return filter === task.state;
+}
 type Notice = { kind: 'success' | 'error'; message: string } | null;
 
 const EMPTY_GRAPH: GraphSnapshot = {
   revision: 0,
-  allowedTypes: ['folder', 'baidu'],
+  allowedTypes: ['folder', 'baidu', 'photos'],
   allowCycles: false,
   nodes: [],
   edges: [],
@@ -88,14 +123,17 @@ const EMPTY_GRAPH: GraphSnapshot = {
 
 const VIEW_META = {
   graph: { label: '节点图', icon: Network, title: '节点拓扑', detail: '管理存储入口与数据流向' },
-  sync: { label: '同步任务', icon: GitBranch, title: '同步任务', detail: '查看并调度节点间传输' },
-  duplicates: { label: '重复文件', icon: Copy, title: '重复文件', detail: '按内容指纹审查重复项' },
-  files: { label: '全局文件', icon: Database, title: '全局文件', detail: '跨节点浏览与搜索' },
-  tags: { label: '媒体标签', icon: Tags, title: '媒体标签', detail: '跨节点管理图片和视频的标签' },
+  tasks: { label: '后台任务', icon: Activity, title: '后台任务', detail: '查看正在执行的操作和最近的结果' },
+  cleanup: { label: '存储清理', icon: HardDrive, title: '存储清理', detail: '查找可清理的文件' },
+  files: { label: '全局搜索', icon: Database, title: '全局搜索', detail: '跨节点浏览与搜索' },
+  tags: { label: '智能分类', icon: Tags, title: '智能分类', detail: '按类别浏览各节点的图片和视频' },
+  authorization: { label: '授权', icon: KeyRound, title: '授权', detail: '管理 Cubby 的外部存储接入' },
 } satisfies Record<ViewId, { label: string; icon: typeof Network; title: string; detail: string }>;
 
 function viewFromLocation(): ViewId {
   const id = window.location.hash.replace(/^#\/?/, '');
+  if (id === 'duplicates') return 'cleanup';
+  if (id === 'sync') return 'tasks';
   return Object.hasOwn(VIEW_META, id) ? id as ViewId : id === 'media' ? 'files' : 'graph';
 }
 
@@ -106,27 +144,28 @@ function formatBytes(bytes: number) {
   return `${(bytes / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
 }
 
+const shortDateTime = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+});
+
 function formatTime(value: string | null) {
-  if (!value) return '—';
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(value));
+  return value ? shortDateTime.format(new Date(value)) : '—';
 }
 
 function stateLabel(state: string) {
   return ({
-    ready: '就绪',
+    ready: '连接正常',
     draft: '草稿',
     cancelled: '已取消',
     pending: '待执行',
     running: '执行中',
     completed: '已完成',
+    partial: '部分完成',
+    interrupted: '已中断',
     failed: '失败',
     unconfigured: '待配置',
     unauthorized: '待授权',
+    directory_unauthorized: '目录未授权',
     expired: '已过期',
     offline: '离线',
     disabled: '已停用',
@@ -140,15 +179,104 @@ function roleLabel(role: NodeRole) {
 }
 
 function ProviderIcon({ type, size = 18 }: { type: NodeType; size?: number }) {
+  if (type === 'photos') return <Images size={size} aria-hidden="true" />;
   return type === 'baidu'
     ? <img className="provider-logo" src={baiduNetdiskLogo} width={size} height={size} alt="" />
     : <Folder size={size} aria-hidden="true" />;
 }
 
+const providerNames: Record<NodeType, string> = { folder: '文件夹', baidu: '百度网盘', photos: '系统图库' };
+
+type ListingStats = { files: number; imageFiles: number; videoFiles: number; mediaBytes: number };
+
+function nodeMediaState(index: NodeStatus['indexStats'], listing?: ListingStats) {
+  if (index?.mediaFiles != null && index.analyzedFiles != null) {
+    return { kind: 'saved' as const, mediaCount: index.mediaFiles, analyzed: index.analyzedFiles };
+  }
+  if (listing) return { kind: 'listed' as const, mediaCount: listing.imageFiles + listing.videoFiles };
+  return { kind: 'unknown' as const };
+}
+
 type StorageNodeData = {
   node: GraphNode;
+  baiduAppName?: string | null;
   status?: NodeStatus;
   connections?: { incoming: number; outgoing: number };
+  directory?: DirectoryEntry;
+  directoryRootId?: string;
+  inventory?: string;
+  inventoryDetail?: string;
+  inventoryError?: string | null;
+  inventoryWaiting?: boolean;
+  taskStatus: CardTaskStatus;
+  listingStats?: ListingStats;
+  indexStats?: NodeStatus['indexStats'];
+};
+
+type CardTaskStatus = {
+  tone: 'running' | 'pending' | 'failed' | 'partial' | 'completed' | 'idle';
+  text: string;
+  detail?: string;
+  more?: number;
+};
+
+function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof inventoryActivity>, {
+  enabled, known, media, inventoryName,
+}: { enabled: boolean; known: boolean; media: ReturnType<typeof nodeMediaState>; inventoryName: string }): CardTaskStatus {
+  if (!enabled) return { tone: 'idle', text: '节点已停用' };
+  const outstanding: CardTaskStatus[] = [];
+  const labels = { running: '执行中', pending: '等待中', failed: '失败', partial: '部分完成', interrupted: '已中断' };
+  for (const task of tasks) {
+    if (task.state === 'completed' || task.state === 'draft' || task.state === 'cancelled') continue;
+    const name = task.mediaType === 'image' ? '分析图片（CLIP 与标签）'
+      : task.mediaType === 'video' ? '分析视频（CLIP 与标签）' : taskTitles[task.type];
+    outstanding.push({
+      tone: task.state === 'interrupted' ? 'partial' : task.state,
+      text: `${name} · ${labels[task.state]}`,
+      detail: [task.error || task.phase, task.current].filter(Boolean).join(' · '),
+    });
+  }
+  const inventoryTracked = tasks.some((task) => (task.type === 'inventory' || task.type === 'cloud_inventory')
+    && (task.state === 'running' || task.state === 'pending'));
+  if (!inventoryTracked && inventory.tone) {
+    const suffix = inventory.tone === 'running' ? '执行中' : inventory.tone === 'pending' ? '等待中' : '失败';
+    const name = media.kind === 'listed' && inventory.tone === 'pending' ? '保存清单' : inventoryName;
+    outstanding.push({ tone: inventory.tone, text: `${name} · ${suffix}`, detail: inventory.error || inventory.text });
+  }
+  const priority = { failed: 0, partial: 1, running: 2, pending: 3, completed: 4, idle: 5 };
+  outstanding.sort((a, b) => priority[a.tone] - priority[b.tone]);
+  if (outstanding.length) return {
+    ...outstanding[0], more: outstanding.length - 1,
+    detail: outstanding.map((task) => [task.text, task.detail].filter(Boolean).join('：')).join('\n'),
+  };
+  if (!known) return { tone: 'idle', text: '任务状态待更新' };
+  if (media.kind === 'unknown') return { tone: 'idle', text: '未获取清单' };
+  if (media.kind === 'listed') return {
+    tone: 'pending', text: '清单未保存',
+    detail: '图片与视频数量来自实时目录。',
+  };
+  if (media.mediaCount === 0) return {
+    tone: 'idle', text: '无需媒体分析', detail: '文件清单已获取，当前目录没有可分析的图片或视频。',
+  };
+  const remaining = media.mediaCount - media.analyzed;
+  if (remaining > 0) return {
+    tone: 'pending', text: `CLIP 与标签 · ${remaining.toLocaleString('zh-CN')} 个待分析`,
+    detail: '仍有图片或视频未分析，可在节点详情手动启动分析。',
+  };
+  return {
+    tone: 'completed', text: '任务完成',
+    detail: '当前图片和视频均已分析。',
+  };
+}
+
+type DirectoryToggle = {
+  label: string;
+  expanded: boolean;
+  count?: number;
+  discovering?: boolean;
+  error?: string | null;
+  retry?: boolean;
+  activate: () => void;
 };
 
 type CanvasNode = Node<StorageNodeData>;
@@ -158,43 +286,192 @@ type NodeMotion = { position: XYPosition; dragging?: boolean };
 const NODE_CARD_WIDTH = 624;
 const NODE_CARD_HEIGHT = NODE_CARD_WIDTH * 3 / 4;
 const NODE_CARD_GAP = 48;
+const DIRECTORY_CARD_WIDTH = NODE_CARD_WIDTH;
+const DIRECTORY_CARD_HEIGHT = 128;
+const DIRECTORY_COLUMN_GAP = 112;
+const DIRECTORY_BRANCH_GAP = 46;
+const DENSE_DIRECTORY_THRESHOLD = 10;
+const DENSE_DIRECTORY_GAP = 16;
+const DIRECTORY_STEM = 60;
+const DIRECTORY_TOGGLE_OFFSET = DIRECTORY_STEM * 2 / 3;
+const DIRECTORY_TOGGLE_CLEARANCE = 90;
+const DIRECTORY_HANDLE_TOP = 0.66;
+const DIRECTORY_HANDLE_STYLE = { top: `${DIRECTORY_HANDLE_TOP * 100}%` };
+const ROLE_ORDER: Record<NodeRole, number> = { source: 0, both: 1, sink: 2 };
+const compareGraphNodes = (a: GraphNode, b: GraphNode) =>
+  ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.id.localeCompare(b.id);
+const directoryId = (nodeId: string, path: string) => `dir/${nodeId}/${path}`;
+const inventoryPhaseLabels = {
+  queued: '目录清单排队中',
+  checking: '正在检查目录连接',
+  listing: '正在读取目录清单',
+  saving: '正在保存清单与 MD5',
+  publishing: '正在回传节点数据库',
+  done: '目录清单读取完成',
+};
+
+function inventoryActivity(tree?: DirectoryTopology, path?: string, hasStats = false, hasListing = false, photos = false): {
+  text?: string; detail?: string; error?: string | null; waiting?: boolean; tone?: 'pending' | 'running' | 'failed';
+} {
+  if (!tree) return {};
+  const progress = tree.inventoryProgress;
+  const step = progress?.publishStep || (progress ? inventoryPhaseLabels[progress.phase] : '');
+  const error = path === undefined ? tree.error || tree.inventoryErrors?.[''] : tree.inventoryErrors?.[path];
+  if (photos) {
+    if (tree.state === 'running') {
+      const saving = progress?.phase === 'saving';
+      return {
+        text: saving ? '保存图库清单' : '正在读取系统图库', waiting: true, tone: 'running',
+        detail: saving ? `已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个文件` : undefined,
+      };
+    }
+    return error ? { text: '图库清单读取失败', error, tone: 'failed' } : {};
+  }
+  if (path !== undefined) {
+    if (error) return { text: '清单读取失败', error, tone: 'failed' };
+    if (tree.state === 'running' && progress?.path === path && !['queued', 'checking'].includes(progress.phase)) {
+      return { text: step, tone: 'running', detail: `已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个直属文件` };
+    }
+    if (tree.state === 'running' && !hasStats) return { text: hasListing ? '清单未保存' : '等待目录统计', tone: 'pending' };
+    return {};
+  }
+  const failed = Object.keys(tree.inventoryErrors ?? {}).length;
+  if (tree.state === 'running') {
+    if (!progress) return { text: '正在读取目录清单', waiting: true, tone: 'running' };
+    const counts = `本轮已完成 ${progress.completed.toLocaleString('zh-CN')} / 已发现 ${progress.discovered.toLocaleString('zh-CN')} 个目录`;
+    const active = ['listing', 'saving', 'publishing'].includes(progress.phase);
+    return { text: `${step} · ${counts}${failed ? ` · ${failed} 个失败` : ''}`, tone: progress.phase === 'queued' ? 'pending' : 'running',
+      detail: active ? `${progress.path || '根目录'} · 已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个直属文件` : undefined, waiting: true };
+  }
+  if (error || failed) return { text: failed ? `${failed} 个目录读取失败` : '目录清单读取失败', error, tone: 'failed' };
+  if (progress && tree.state === 'ready') return { text: `目录清单已完成 · ${progress.completed.toLocaleString('zh-CN')} 个目录` };
+  return {};
+}
+const canvasCardBounds = (node: CanvasNode) => ({
+  ...node.position,
+  width: node.width ?? NODE_CARD_WIDTH,
+  height: node.data.directory ? DIRECTORY_CARD_HEIGHT : NODE_CARD_HEIGHT,
+});
+
+type DirectoryBranch = {
+  entry: DirectoryEntry;
+  depth: number;
+  children: DirectoryBranch[];
+  height: number;
+  top: number;
+};
+
+function layoutDirectoryBranches(nodeId: string, childrenByPath: Map<string, DirectoryEntry[]>, expanded: Set<string>) {
+  const makeBranches = (path: string, depth: number): DirectoryBranch[] => (childrenByPath.get(path) ?? [])
+    .map((entry) => ({ entry, depth, children: [], height: DIRECTORY_CARD_HEIGHT, top: 0 }));
+  const firstLevel = expanded.has(nodeId) ? makeBranches('', 1) : [];
+  const rows = [...firstLevel];
+  let maxDepth = 0;
+  for (const branch of rows) {
+    maxDepth = Math.max(maxDepth, branch.depth);
+    if (!expanded.has(directoryId(nodeId, branch.entry.path))) continue;
+    branch.children = makeBranches(branch.entry.path, branch.depth + 1);
+    for (const child of branch.children) rows.push(child);
+  }
+  const gapFor = (branches: DirectoryBranch[]) => branches.length >= DENSE_DIRECTORY_THRESHOLD
+    ? DENSE_DIRECTORY_GAP : DIRECTORY_BRANCH_GAP;
+  const span = (branches: DirectoryBranch[]) => branches.reduce((height, branch) => height + branch.height, 0)
+    + Math.max(0, branches.length - 1) * gapFor(branches);
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const branch = rows[index];
+    branch.height = Math.max(DIRECTORY_CARD_HEIGHT, span(branch.children));
+  }
+  const place = (branches: DirectoryBranch[], center: number) => {
+    let top = center - span(branches) / 2;
+    const gap = gapFor(branches);
+    for (const branch of branches) {
+      branch.top = top;
+      top += branch.height + gap;
+    }
+  };
+  place(firstLevel, NODE_CARD_HEIGHT / 2);
+  for (const branch of rows) place(branch.children, branch.top + branch.height / 2);
+  return {
+    rows,
+    height: Math.max(NODE_CARD_HEIGHT, span(firstLevel)),
+    width: NODE_CARD_WIDTH + maxDepth * (DIRECTORY_CARD_WIDTH + DIRECTORY_COLUMN_GAP),
+  };
+}
 
 function StorageNode({ data, selected }: NodeProps<CanvasNode>) {
-  const { node, status, connections } = data;
+  const appLabel = data.baiduAppName === undefined ? null : (
+    <small className="flow-node-app" title={data.baiduAppName ? `开放平台应用：${data.baiduAppName}` : '未填写应用名称'}>
+      {data.baiduAppName ? `应用：${data.baiduAppName}` : '未填写应用名称'}
+    </small>
+  );
+  const { node, status, connections, directory, inventory, inventoryDetail, inventoryError, inventoryWaiting, taskStatus, listingStats, indexStats: stats } = data;
   const state = node.enabled ? status?.state || 'unknown' : 'disabled';
+  const photos = node.type === 'photos';
   const path = status?.root;
-  const stats = status?.indexStats;
-  const indexState = stats ? '已建立文件清单' : stats === null ? '尚未建立文件清单' : '文件清单状态未读取';
+  const fileStats = stats?.imageFiles != null && stats.videoFiles != null ? stats : listingStats ?? stats;
+  const media = nodeMediaState(stats, listingStats);
+  const number = (value: number) => value.toLocaleString('zh-CN');
+  const analysisProgress = media.kind === 'saved' ? `${number(media.analyzed)} / ${number(media.mediaCount)}`
+    : media.kind === 'listed' ? (media.mediaCount === 0 ? '0 / 0' : `— / ${number(media.mediaCount)}`)
+      : !node.enabled ? '节点已停用' : inventoryError ? '清单不可用' : inventoryWaiting ? '等待目录统计' : '未获取目录统计';
+  const analysisHint = media.kind === 'saved' ? `已分析 ${number(media.analyzed)} 个，图片与视频共 ${number(media.mediaCount)} 个`
+    : media.kind === 'listed' ? (media.mediaCount === 0 ? '当前目录没有可分析的图片或视频。' : '目录已读取，保存清单后可确认已分析数量。')
+      : undefined;
   const role = { source: '仅发出', sink: '仅接收', both: '可收发' }[node.role];
+  const TaskIcon = { completed: Check, running: LoaderCircle, pending: Clock3, failed: AlertCircle, partial: AlertCircle, idle: Minus }[taskStatus.tone];
+  const taskBadge = <span className="flow-node-task" data-tone={taskStatus.tone} title={taskStatus.detail || taskStatus.text}>
+    <TaskIcon size={15} aria-hidden="true" />
+    <span>{taskStatus.text}</span>
+    {!!taskStatus.more && <b aria-label={`另有 ${taskStatus.more} 项任务`}>+{taskStatus.more}</b>}
+  </span>;
   return (
-    <div className={`flow-node ${selected ? 'is-selected' : ''} ${!node.enabled ? 'is-disabled' : ''}`} style={{ width: NODE_CARD_WIDTH }}>
-      {node.role !== 'source' && <Handle type="target" position={Position.Left} title="接收同步" />}
+    <div className={`flow-node ${directory ? 'is-directory' : ''} ${selected ? 'is-selected' : ''} ${!node.enabled ? 'is-disabled' : ''}`}
+      style={{ width: NODE_CARD_WIDTH, height: directory ? DIRECTORY_CARD_HEIGHT : undefined }}>
+      {directory && <Handle id="parent" type="target" position={Position.Left} className="directory-handle" isConnectable={false} />}
+      {!directory && node.role !== 'source' && <Handle type="target" position={Position.Left} title="接收同步" />}
       <div className="flow-node-header">
         <div className="flow-node-icon" data-provider={node.type}><ProviderIcon type={node.type} size={node.type === 'baidu' ? 54 : 32} /></div>
         <div className="flow-node-copy">
           <strong title={node.name}>{node.name}</strong>
-          <span>{node.type === 'baidu' ? '百度网盘' : '本地文件夹'} · {role}</span>
+          {!directory && <span>{node.type === 'folder' ? '本地文件夹' : providerNames[node.type]} · {photos ? '只读' : role} · 连线 {connections?.incoming ?? 0} 入 / {connections?.outgoing ?? 0} 出</span>}
+          {directory ? taskBadge : appLabel}
         </div>
         <span className="flow-node-status" data-state={state} title={status?.error || undefined}>
           <i className={`state-dot state-${state}`} aria-hidden="true" />{stateLabel(state)}
         </span>
       </div>
-      <dl className="flow-node-location">
-        <div><dt>目录</dt><dd><code title={path || undefined}>{path || '未读取'}</code></dd></div>
-        <div><dt>ID</dt><dd><code title={node.id}>{node.id}</code></dd></div>
-      </dl>
+      {!directory && (
+        <dl className="flow-node-location">
+          <div><dt>{photos ? '来源' : '目录'}</dt><dd><code title={path || undefined}>{photos ? 'macOS 照片' : path || '未读取'}</code></dd></div>
+          <div><dt>ID</dt><dd><code title={node.id}>{node.id}</code></dd></div>
+          {inventory && <div className="flow-node-inventory">
+            <dt>清单</dt><dd><strong title={inventoryError || undefined}>{inventory}</strong>
+              {inventoryDetail && <small title={inventoryDetail}>{inventoryDetail}</small>}</dd>
+          </div>}
+          <div><dt>任务</dt><dd>{taskBadge}</dd></div>
+        </dl>
+      )}
       <dl className="flow-node-metrics">
-        <div><dt>清单文件数</dt><dd>{stats ? stats.files.toLocaleString('zh-CN') : '—'}</dd></div>
-        <div><dt>清单文件总大小</dt><dd>{stats ? formatBytes(stats.bytes) : '—'}</dd></div>
-        <div><dt>同步连线</dt><dd className="flow-node-links"><span>入 <b>{connections?.incoming ?? 0}</b></span><span>出 <b>{connections?.outgoing ?? 0}</b></span></dd></div>
+        <div><dt>图片数</dt><dd>{fileStats?.imageFiles?.toLocaleString('zh-CN') ?? '—'}</dd></div>
+        <div><dt>视频数</dt><dd>{fileStats?.videoFiles?.toLocaleString('zh-CN') ?? '—'}</dd></div>
+        <div><dt>其他文件数</dt><dd>{fileStats?.imageFiles != null && fileStats.videoFiles != null
+          ? (fileStats.files - fileStats.imageFiles - fileStats.videoFiles).toLocaleString('zh-CN') : '—'}</dd></div>
+        <div><dt>图片与视频总大小</dt><dd>{photos ? '未统计' : fileStats?.mediaBytes != null ? formatBytes(fileStats.mediaBytes) : '—'}</dd></div>
+        <div><dt>CLIP 与标签进度</dt><dd className="flow-node-analysis" title={analysisHint}
+          data-unavailable={media.kind === 'unknown' || (media.kind === 'listed' && media.mediaCount > 0) || undefined}>{analysisProgress}</dd></div>
       </dl>
-      <div className="flow-node-index"><Database size={17} aria-hidden="true" />{indexState}</div>
-      {node.role !== 'sink' && <Handle type="source" position={Position.Right} title="发起同步" />}
+      {!directory && node.role !== 'sink' && <Handle type="source" position={Position.Right} title="发起同步" />}
+      <Handle id="directories" type="source" position={Position.Right} className="directory-handle" style={DIRECTORY_HANDLE_STYLE} isConnectable={false} />
+      <Handle id="directory-stub" type="target" position={Position.Right} className="directory-handle" style={DIRECTORY_HANDLE_STYLE} isConnectable={false} />
     </div>
   );
 }
 
 const nodeTypes = { storage: StorageNode };
+
+const asDirectoryNode = (root: GraphNode, entry: DirectoryEntry): GraphNode => ({
+  ...root, id: entry.id, name: entry.label ?? entry.name, role: entry.role ?? root.role, enabled: entry.enabled ?? root.enabled, metadata: {},
+});
 
 type SyncEdge = Edge<{ openTask: (id: string) => void; direction: string }, 'syncTask'>;
 
@@ -208,7 +485,7 @@ function SyncTaskEdge({ id, data, markerEnd, style, interactionWidth, ...points 
           type="button"
           className="edge-task-button nodrag nopan"
           style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
-          aria-label={`查看同步任务：${data?.direction ?? `${points.source} → ${points.target}`}`}
+          aria-label={`查看传输任务：${data?.direction ?? `${points.source} → ${points.target}`}`}
           title={data?.direction}
           onClick={(event) => { event.stopPropagation(); data?.openTask(id); }}
         >
@@ -219,7 +496,41 @@ function SyncTaskEdge({ id, data, markerEnd, style, interactionWidth, ...points 
   );
 }
 
-const edgeTypes = { syncTask: SyncTaskEdge };
+type DirectoryEdge = Edge<{ stub?: boolean; toggle?: DirectoryToggle }, 'directory'>;
+
+function DirectoryBranchEdge({ id, data, ...points }: EdgeProps<DirectoryEdge>) {
+  const { sourceX, sourceY } = points;
+  const stemX = sourceX + DIRECTORY_STEM;
+  const [curve] = getBezierPath({ ...points, sourceX: stemX });
+  const stem = `M ${sourceX},${sourceY} H ${stemX}`;
+  const toggle = data?.toggle;
+  const busy = toggle?.discovering && toggle.count == null && toggle.expanded;
+  const Icon = busy ? LoaderCircle : toggle?.retry ? RefreshCw : toggle?.expanded ? Minus : Plus;
+  const countLabel = toggle?.count === undefined ? undefined : `${toggle.count} 个直接子节点`;
+  return (
+    <>
+      {(!toggle || data?.stub) && <BaseEdge id={id} path={data?.stub ? stem : `${stem} ${curve}`} interactionWidth={0} />}
+      {toggle && <EdgeLabelRenderer>
+        <button
+          type="button"
+          className="directory-edge-toggle nodrag nopan"
+          style={{ transform: `translate(-50%, -50%) translate(${sourceX + DIRECTORY_TOGGLE_OFFSET}px, ${sourceY}px)` }}
+          aria-label={toggle.label}
+          aria-description={countLabel}
+          aria-expanded={toggle.expanded}
+          aria-busy={busy || undefined}
+          title={[toggle.error || toggle.label, countLabel].filter(Boolean).join(' · ')}
+          onClick={(event) => { event.stopPropagation(); toggle.activate(); }}
+        >
+          <Icon size={countLabel ? 18 : 20} className={busy ? 'spin' : undefined} aria-hidden="true" />
+          {toggle.count !== undefined && <span aria-hidden="true">{toggle.count}</span>}
+        </button>
+      </EdgeLabelRenderer>}
+    </>
+  );
+}
+
+const edgeTypes = { syncTask: SyncTaskEdge, directory: DirectoryBranchEdge };
 
 const SYNC_EDGE_MARKERS = {
   enabled: { type: MarkerType.ArrowClosed, color: '#4c691f', width: 40, height: 40, markerUnits: 'userSpaceOnUse' },
@@ -238,16 +549,28 @@ function storedNodePosition(node: GraphNode): XYPosition | null {
     : null;
 }
 
+function writeNodePosition(node: GraphNode, position: XYPosition) {
+  const layout = node.metadata.layout;
+  return api.updateNode(node.id, {
+    metadata: {
+      ...node.metadata,
+      layout: { ...(layout && typeof layout === 'object' ? layout : {}), position },
+    },
+  });
+}
+
 function Dialog({
   open,
   title,
   eyebrow,
+  headerAction,
   children,
   onClose,
 }: {
   open: boolean;
   title: string;
   eyebrow: string;
+  headerAction?: React.ReactNode;
   children: React.ReactNode;
   onClose: () => void;
 }) {
@@ -257,31 +580,13 @@ function Dialog({
       <section className="dialog" role="dialog" aria-modal="true" aria-label={title} onMouseDown={(event) => event.stopPropagation()}>
         <header className="dialog-head">
           <div><span>{eyebrow}</span><h2>{title}</h2></div>
-          <button className="icon-button" onClick={onClose} title="关闭"><X size={18} /></button>
+          <div className="dialog-head-actions">
+            {headerAction}
+            <button className="icon-button" onClick={onClose} title="关闭"><X size={18} /></button>
+          </div>
         </header>
         {children}
       </section>
-    </div>
-  );
-}
-
-function EmptyState({
-  icon: Icon,
-  title,
-  detail,
-  action,
-}: {
-  icon: typeof Database;
-  title: string;
-  detail: string;
-  action?: React.ReactNode;
-}) {
-  return (
-    <div className="empty-state">
-      <Icon size={28} strokeWidth={1.5} />
-      <strong>{title}</strong>
-      <span>{detail}</span>
-      {action}
     </div>
   );
 }
@@ -290,17 +595,58 @@ function App() {
   const [view, setView] = useState<ViewId>(viewFromLocation);
   const [graph, setGraph] = useState<GraphSnapshot>(EMPTY_GRAPH);
   const [statuses, setStatuses] = useState<Record<string, NodeStatus>>({});
+  const [listingStats, setListingStats] = useState<Record<string, ListingStats | undefined>>({});
   const [tasks, setTasks] = useState<SyncTask[]>([]);
-  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
+  const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[] | null>(null);
+  const [backgroundTaskFilter, setBackgroundTaskFilter] = useState<TaskFilter>('active');
+  const visibleBackgroundTasks = useMemo(
+    () => backgroundTasks?.filter((task) => matchesTaskFilter(task, backgroundTaskFilter)) ?? null,
+    [backgroundTasks, backgroundTaskFilter],
+  );
+  const [backgroundTaskError, setBackgroundTaskError] = useState(false);
+  const [backgroundTaskRefresh, setBackgroundTaskRefresh] = useState(0);
+  const [duplicateResult, setDuplicateResult] = useState<DuplicateCheckResult | null>(null);
+  const [duplicateMediaType, setDuplicateMediaType] = useState<CatalogMediaType | null>(null);
+  const [duplicateChecking, setDuplicateChecking] = useState(false);
+  const [duplicateNodeId, setDuplicateNodeId] = useState(() => {
+    try { return localStorage.getItem('cubby.duplicateNodeId') || ''; } catch { return ''; }
+  });
   const [catalogRefresh, setCatalogRefresh] = useState(0);
+  const [cleanupTab, setCleanupTab] = useState<CleanupTab>('duplicates');
+  const [cleanupRevision, setCleanupRevision] = useState(0);
+  useEffect(() => {
+    if (view !== 'cleanup') setCleanupTab('duplicates');
+  }, [view]);
   const [tagsRefresh, setTagsRefresh] = useState(0);
+  const [authorizationRefresh, setAuthorizationRefresh] = useState(0);
+  const [baiduAppNames, setBaiduAppNames] = useState(new Map<string, string | null>());
+  useEffect(() => {
+    if (view !== 'graph' || !graph.nodes.some(({ type }) => type === 'baidu')) return;
+    let current = true;
+    void api.baiduConnections().then(({ connections }) => {
+      if (current) setBaiduAppNames(new Map(connections.flatMap(({ appName, nodes }) => (
+        nodes.map(({ id }) => [id, appName] as const)
+      ))));
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [view, graph.nodes]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedDirectory, setSelectedDirectory] = useState<{ node: GraphNode; entry: DirectoryEntry } | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [directoryTopologies, setDirectoryTopologies] = useState<Record<string, DirectoryTopology>>({});
+  const [directoryRefresh, setDirectoryRefresh] = useState(0);
+  const [expandedDirectories, setExpandedDirectories] = useState<Set<string>>(() => new Set());
+  const [focusBranchId, setFocusBranchId] = useState<string | null>(null);
+  const [locateTarget, setLocateTarget] = useState<string | null>(null);
+  const onLocated = useCallback((id: string) => {
+    setLocateTarget((current) => current === id ? null : current);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [online, setOnline] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [nodeDialog, setNodeDialog] = useState(false);
+  const [volumeForNode, setVolumeForNode] = useState<MountedVolume | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [nodeMotion, setNodeMotion] = useState<Record<string, NodeMotion>>({});
   const [nodeMeasurements, setNodeMeasurements] = useState<Record<string, NonNullable<CanvasNode['measured']>>>({});
@@ -313,6 +659,8 @@ function App() {
   const loadGraph = useCallback(async (renamed?: { from: string; to: string }) => {
     const next = await api.graph();
     setGraph(next);
+    setDirectoryRefresh((value) => value + 1);
+    setSelectedDirectory((current) => current && next.nodes.some((node) => node.id === current.node.id) ? current : null);
     setSelectedNodeId((current) => {
       const id = renamed && current === renamed.from ? renamed.to : current;
       return id && next.nodes.some((node) => node.id === id) ? id : null;
@@ -320,11 +668,14 @@ function App() {
     const settled = await Promise.allSettled(
       next.nodes.map(async (node) => [node.id, await api.nodeStatus(node.id)] as const),
     );
-    const nextStatuses: Record<string, NodeStatus> = {};
-    for (const result of settled) {
-      if (result.status === 'fulfilled') nextStatuses[result.value[0]] = result.value[1];
-    }
-    setStatuses(nextStatuses);
+    setStatuses((current) => ({ ...current, ...Object.fromEntries(settled.map((result, index) => {
+      const node = next.nodes[index];
+      return result.status === 'fulfilled' ? result.value : [node.id, {
+        id: node.id, type: node.type, name: node.name, role: node.role,
+        root: current[node.id]?.root, indexStats: current[node.id]?.indexStats,
+        state: 'error', error: '无法读取节点连接状态，请刷新重试',
+      }];
+    })) }));
     return next;
   }, []);
 
@@ -334,7 +685,6 @@ function App() {
       await Promise.all([
         loadGraph(),
         api.syncTasks().then(({ tasks: rows }) => setTasks(rows)),
-        api.duplicates().then(({ groups }) => setDuplicates(groups)),
         api.health().then(() => setOnline(true)),
       ]);
     } catch (error) {
@@ -347,6 +697,76 @@ function App() {
 
   useEffect(() => { void refreshAll(); }, [refreshAll]);
 
+  const viewingTasks = view === 'tasks';
+  useEffect(() => { if (!viewingTasks) setBackgroundTaskFilter('active'); }, [viewingTasks]);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const { tasks: rows } = await api.backgroundTasks(controller.signal);
+        if (!controller.signal.aborted) {
+          setBackgroundTasks(rows);
+          setBackgroundTaskError(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setBackgroundTaskError(true);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(read, viewingTasks ? 1200 : 3500);
+      }
+    };
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [viewingTasks, backgroundTaskRefresh]);
+
+  useEffect(() => {
+    if (view !== 'graph' && view !== 'tasks') return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const { directories, analysisRunning } = await api.directoryTopologies(controller.signal);
+        if (controller.signal.aborted) return;
+        setDirectoryTopologies(directories);
+        setSelectedDirectory((current) => {
+          if (!current) return null;
+          const tree = directories[current.node.id];
+          const entry = tree?.entries.find((item) => item.path === current.entry.path);
+          return entry ? { ...current, entry } : tree?.state === 'ready' ? null : current;
+        });
+        if ((view === 'graph' && analysisRunning) || Object.values(directories).some(({ state }) => state === 'running')) {
+          timer = setTimeout(read, view === 'graph' ? 900 : 2500);
+        }
+      } catch {
+        // A failed read must not clear the directory tree already shown on the canvas.
+        if (!controller.signal.aborted) timer = setTimeout(read, 2500);
+      }
+    };
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [view, directoryRefresh]);
+
+  const discoverDirectories = useCallback((id: string) => {
+    void api.discoverDirectories(id).then(({ directories }) => {
+      setDirectoryTopologies(directories);
+      setDirectoryRefresh((value) => value + 1);
+    }).catch((error) => notify('error', error instanceof Error ? error.message : '无法读取子目录'));
+  }, [notify]);
+
+  const toggleDirectory = useCallback((id: string) => {
+    setExpandedDirectories((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleBranch = useCallback((id: string, expanded: boolean) => {
+    toggleDirectory(id);
+    setFocusBranchId((current) => expanded ? (current === id ? null : current) : id);
+  }, [toggleDirectory]);
+  const onFocusedBranch = useCallback(() => setFocusBranchId(null), []);
+
   useEffect(() => {
     const onHashChange = () => setView(viewFromLocation());
     window.addEventListener('hashchange', onHashChange);
@@ -355,36 +775,119 @@ function App() {
 
   useEffect(() => {
     const nodeIds = new Set(graph.nodes.map((node) => node.id));
-    const prune = <T,>(current: Record<string, T>) => {
-      const staleIds = Object.keys(current).filter((nodeId) => !nodeIds.has(nodeId));
+    const prune = <T,>(current: Record<string, T>, keep: (id: string) => boolean) => {
+      const staleIds = Object.keys(current).filter((nodeId) => !keep(nodeId));
       if (!staleIds.length) return current;
       const next = { ...current };
       for (const nodeId of staleIds) delete next[nodeId];
       return next;
     };
-    setNodeMotion(prune);
-    setNodeMeasurements(prune);
+    setNodeMotion((current) => prune(current, (id) => nodeIds.has(id)));
+    setNodeMeasurements((current) => prune(current, (id) => (
+      nodeIds.has(id) || (id.startsWith('dir/') && nodeIds.has(id.split('/', 2)[1]))
+    )));
   }, [graph.nodes]);
 
   const selectedNode = graph.nodes.find((node) => node.id === selectedNodeId) || null;
+  const selectedDirectoryId = selectedDirectory?.entry.id;
+  const selectedTree = directoryTopologies[selectedNode?.id ?? selectedDirectory?.node.id ?? ''];
+  const selectedIndexStats = selectedNode ? selectedTree?.rootIndexStats : selectedDirectory?.entry.indexStats;
+  const selectedInventory = inventoryActivity(selectedTree, selectedDirectory?.entry.path, Boolean(selectedIndexStats),
+    Boolean(listingStats[selectedNode?.id ?? selectedDirectory?.entry.id ?? '']));
+  const selectedPublish = backgroundTasks?.find((task) => task.type === 'publish'
+    && task.nodeId === (selectedNode?.id ?? selectedDirectoryId));
+  const inventoryTaskVersion = backgroundTasks?.filter((task) => task.type === 'inventory' && task.state === 'completed')
+    .slice(0, 1).map((task) => task.id).join('') ?? '';
+  useEffect(() => {
+    if (inventoryTaskVersion) setDirectoryRefresh((value) => value + 1);
+  }, [inventoryTaskVersion]);
+  const selectedInventoryVersion = selectedTree
+    ? [selectedTree.state, selectedIndexStats?.files, selectedIndexStats?.bytes,
+      selectedIndexStats?.fingerprintedFiles, selectedIndexStats?.analyzedFiles,
+      selectedPublish?.id, selectedPublish?.state, inventoryTaskVersion].join(':')
+    : [selectedPublish?.id, selectedPublish?.state, inventoryTaskVersion].join(':');
+  useEffect(() => {
+    if (!selectedDirectoryId) return;
+    let current = true;
+    void api.nodeStatus(selectedDirectoryId).then((status) => {
+      if (current) setStatuses((previous) => ({ ...previous, [selectedDirectoryId]: status }));
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [selectedDirectoryId, directoryRefresh]);
   const selectedEdge = graph.edges.find((edge) => edge.id === selectedEdgeId) || null;
   const selectedTask = selectedEdge ? tasks.find((task) => task.edgeId === selectedEdge.id) : undefined;
+
+  const selectGraphNode = (node: GraphNode, entry?: DirectoryEntry) => {
+    setSelectedNodeId(entry ? null : node.id);
+    setSelectedDirectory(entry ? { node, entry } : null);
+    setSelectedEdgeId(null);
+  };
+
+  const locateGraphNode = (node: GraphNode, entry?: DirectoryEntry) => {
+    setFocusBranchId(null);
+    setLocateTarget(entry ? directoryId(node.id, entry.path) : node.id);
+    if (entry) {
+      setExpandedDirectories((current) => {
+        const next = new Set(current).add(node.id);
+        let ancestor = '';
+        for (const part of entry.parentPath ? entry.parentPath.split('/') : []) {
+          ancestor = ancestor ? `${ancestor}/${part}` : part;
+          next.add(directoryId(node.id, ancestor));
+        }
+        return next.size === current.size ? current : next;
+      });
+    }
+    selectGraphNode(node, entry);
+  };
 
   const selectEdge = useCallback((id: string) => {
     setSelectedEdgeId(id);
     setSelectedNodeId(null);
+    setSelectedDirectory(null);
     if (window.matchMedia('(max-width: 760px)').matches) {
       requestAnimationFrame(() => document.getElementById('graph-inspector')?.scrollIntoView({ block: 'nearest' }));
     }
   }, []);
 
+  const refreshDirectoryStats = useCallback(() => setDirectoryRefresh((value) => value + 1), []);
   const updateNodeIndexStats = useCallback((database: NodeDatabase) => {
     setStatuses((current) => {
       const status = current[database.nodeId];
       if (!status) return current;
-      const { files, bytes } = database.summary;
-      return { ...current, [database.nodeId]: { ...status, indexStats: database.exists ? { files, bytes } : null } };
+      return { ...current, [database.nodeId]: { ...status, indexStats: database.indexStats } };
     });
+    setDirectoryTopologies((current) => {
+      let updated = false;
+      const next = Object.fromEntries(Object.entries(current).map(([id, tree]) => {
+        if (id === database.nodeId) {
+          updated = true;
+          return [id, { ...tree, rootIndexStats: database.indexStats }];
+        }
+        if (!tree.entries.some((entry) => entry.id === database.nodeId)) return [id, tree];
+        updated = true;
+        return [id, { ...tree, entries: tree.entries.map((entry) => (
+          entry.id === database.nodeId ? { ...entry, indexStats: database.indexStats } : entry
+        )) }];
+      }));
+      return updated ? next : current;
+    });
+    refreshDirectoryStats();
+  }, [refreshDirectoryStats]);
+  const updateNodeListingStats = useCallback((content: NodeContent) => {
+    if (content.path !== content.root || content.start !== 0 || content.cached) return;
+    let stats: ListingStats | undefined;
+    if (content.nextStart === null) {
+      stats = { files: 0, imageFiles: 0, videoFiles: 0, mediaBytes: 0 };
+      for (const entry of content.entries) {
+        if (entry.kind !== 'file') continue;
+        stats.files++;
+        if (entry.mediaType === 'image') stats.imageFiles++;
+        else if (entry.mediaType === 'video') stats.videoFiles++;
+        else continue;
+        stats.mediaBytes += entry.size;
+      }
+    }
+    setListingStats((current) => ({ ...current, [content.nodeId]: stats }));
   }, []);
 
   const connectionsByNode = useMemo(() => {
@@ -401,14 +904,51 @@ function App() {
     return counts;
   }, [graph.edges]);
 
-  const layoutNodes = useMemo<CanvasNode[]>(() => {
-    const roleOrder: Record<NodeRole, number> = { source: 0, both: 1, sink: 2 };
+  const tasksByNode = useMemo(() => {
+    const result = new Map<string, BackgroundTask[]>();
+    const categories = new Map<string, Set<string>>();
+    for (const task of backgroundTasks ?? []) {
+      if (task.state === 'draft' || task.state === 'cancelled') continue;
+      for (const id of new Set([task.nodeId, task.targetNodeId])) {
+        if (!id) continue;
+        const key = task.type === 'transfer' ? task.id : `${task.type}:${task.mediaType ?? ''}`;
+        const seen = categories.get(id) ?? new Set<string>();
+        const rows = result.get(id) ?? [];
+        if (!seen.has(key) || task.state === 'running' || task.state === 'pending') rows.push(task);
+        seen.add(key);
+        categories.set(id, seen);
+        result.set(id, rows);
+      }
+    }
+    return result;
+  }, [backgroundTasks]);
+  const taskStatusKnown = backgroundTasks !== null && !backgroundTaskError;
+
+  const { layoutNodes, directoryEdges, layoutGroups } = useMemo(() => {
     const roleCounts = new Map<number, number>();
-    const placed: XYPosition[] = [];
+    const placed: Array<XYPosition & { width: number; height: number }> = [];
+    const nodes: CanvasNode[] = [];
+    const directoryEdges: DirectoryEdge[] = [];
+    const layoutGroups: { node: GraphNode; width: number; height: number }[] = [];
+    const directoryEdgeDefaults = {
+      type: 'directory',
+      sourceHandle: 'directories',
+      className: 'flow-directory-edge',
+      selectable: false,
+      focusable: false,
+      deletable: false,
+    } as const;
+    const addDirectoryToggle = (id: string, name: string, stub: boolean, options: Omit<DirectoryToggle, 'label'>) => {
+      const action = options.retry ? '重试读取' : options.expanded ? '收起' : '展开';
+      directoryEdges.push({
+        ...directoryEdgeDefaults, id: `branch/${id}`, source: id, target: id,
+        targetHandle: 'directory-stub', data: { stub, toggle: { ...options, label: `${action}子目录：${name}` } },
+      });
+    };
     const cards = [...graph.nodes]
-      .sort((a, b) => roleOrder[a.role] - roleOrder[b.role] || a.id.localeCompare(b.id))
+      .sort(compareGraphNodes)
       .map((node) => {
-        const column = roleOrder[node.role];
+        const column = ROLE_ORDER[node.role];
         const row = roleCounts.get(column) || 0;
         roleCounts.set(column, row + 1);
         const stored = storedNodePosition(node);
@@ -418,45 +958,152 @@ function App() {
         } };
       })
       .sort((a, b) => Number(Boolean(b.stored)) - Number(Boolean(a.stored)) || a.target.y - b.target.y);
-    return cards.map(({ node, target }) => {
-      const position = { ...target };
-      const verticalSpacing = NODE_CARD_HEIGHT + NODE_CARD_GAP;
-      let overlap: XYPosition | undefined;
-      while ((overlap = placed.find((other) => (
-        Math.abs(other.x - position.x) < NODE_CARD_WIDTH + NODE_CARD_GAP
-        // Compare bounds directly so fractional positions still advance past the overlap.
-        && position.y < other.y + verticalSpacing
-        && other.y < position.y + verticalSpacing
-      )))) {
-        position.y = overlap.y + verticalSpacing;
+    for (const { node, target } of cards) {
+      const tree = Object.hasOwn(directoryTopologies, node.id) ? directoryTopologies[node.id] : undefined;
+      const inventory = inventoryActivity(tree, undefined, false, false, node.type === 'photos');
+      const rootStats = tree?.rootIndexStats ?? statuses[node.id]?.indexStats;
+      const inventoryName = taskTitles[node.type === 'baidu' ? 'cloud_inventory' : 'inventory'];
+      const branches = new Map<string, DirectoryEntry[]>();
+      for (const entry of tree?.entries ?? []) {
+        if (!branches.has(entry.parentPath)) branches.set(entry.parentPath, []);
+        branches.get(entry.parentPath)!.push(entry);
       }
-      placed.push(position);
-      return {
+      const { rows, width, height } = layoutDirectoryBranches(node.id, branches, expandedDirectories);
+      layoutGroups.push({ node, width, height });
+      const position = { ...target };
+      const topOffset = (NODE_CARD_HEIGHT - height) / 2;
+      let top = position.y + topOffset;
+      let overlap: (typeof placed)[number] | undefined;
+      while ((overlap = placed.find((other) => (
+        position.x < other.x + other.width + NODE_CARD_GAP
+        && other.x < position.x + width + NODE_CARD_GAP
+        && top < other.y + other.height + NODE_CARD_GAP
+        && other.y < top + height + NODE_CARD_GAP
+      )))) {
+        top = overlap.y + overlap.height + NODE_CARD_GAP;
+      }
+      position.y = top - topOffset;
+      placed.push({ x: position.x, y: top, width, height });
+      const rootChildren = branches.get('')?.length ?? 0;
+      const rootExpanded = expandedDirectories.has(node.id);
+      if (node.type !== 'photos' && (rootChildren || (node.enabled && tree?.state !== 'ready'))) {
+        const retry = !rootChildren && tree?.state === 'error';
+        addDirectoryToggle(node.id, node.name, !rootChildren || !rootExpanded, {
+          expanded: rootExpanded,
+          count: rootChildren || undefined,
+          discovering: (tree?.state === 'running' && (!tree.inventoryProgress ||
+            (tree.inventoryProgress.path === '' && ['queued', 'checking', 'listing'].includes(tree.inventoryProgress.phase))))
+            || (rootExpanded && !tree && focusBranchId === node.id),
+          error: tree?.error,
+          retry,
+          activate: () => {
+            if (!retry || !rootExpanded) toggleBranch(node.id, rootExpanded);
+            if (retry || (!rootExpanded && (!tree || Boolean(tree.error)))) discoverDirectories(node.id);
+          },
+        });
+      }
+      nodes.push({
         id: node.id,
         type: 'storage',
         position,
-        data: { node, status: statuses[node.id], connections: connectionsByNode.get(node.id) },
+        data: {
+          node, baiduAppName: node.type === 'baidu' ? baiduAppNames.get(node.id) : undefined,
+          status: statuses[node.id] && {
+            ...statuses[node.id], indexStats: rootStats,
+          }, connections: connectionsByNode.get(node.id),
+          inventory: inventory.text, inventoryDetail: inventory.detail, inventoryError: inventory.error,
+          inventoryWaiting: inventory.waiting,
+          listingStats: listingStats[node.id],
+          indexStats: rootStats,
+          taskStatus: cardTaskStatus(tasksByNode.get(node.id) ?? [], inventory, {
+            enabled: node.enabled, known: taskStatusKnown, media: nodeMediaState(rootStats, listingStats[node.id]), inventoryName,
+          }),
+        },
         selected: selectedNodeId === node.id,
-      };
-    });
-  }, [graph.nodes, selectedNodeId, statuses, connectionsByNode]);
+      });
+      for (const { entry, depth, top, height: branchHeight } of rows) {
+        const stats = entry.indexStats ?? statuses[entry.id]?.indexStats;
+        const inventory = inventoryActivity(tree, entry.path, Boolean(stats), Boolean(listingStats[entry.id]));
+        const id = directoryId(node.id, entry.path);
+        const count = branches.get(entry.path)?.length ?? 0;
+        const expanded = expandedDirectories.has(id);
+        if (count) {
+          addDirectoryToggle(id, entry.label ?? entry.name, !expanded, {
+            expanded, count, activate: () => toggleBranch(id, expanded),
+          });
+        }
+        nodes.push({
+          id,
+          type: 'storage',
+          position: {
+            x: position.x + NODE_CARD_WIDTH + DIRECTORY_COLUMN_GAP + (depth - 1) * (DIRECTORY_CARD_WIDTH + DIRECTORY_COLUMN_GAP),
+            y: position.y + top + (branchHeight - DIRECTORY_CARD_HEIGHT) / 2,
+          },
+          width: DIRECTORY_CARD_WIDTH,
+          draggable: false,
+          connectable: false,
+          data: {
+            node: asDirectoryNode(node, entry), directory: entry, directoryRootId: node.id,
+            inventory: inventory.text, inventoryDetail: inventory.detail, inventoryError: inventory.error,
+            inventoryWaiting: tree?.state === 'running',
+            listingStats: listingStats[entry.id],
+            indexStats: stats,
+            taskStatus: cardTaskStatus(tasksByNode.get(entry.id) ?? [], inventory, {
+              enabled: node.enabled && entry.enabled !== false, known: taskStatusKnown, media: nodeMediaState(stats, listingStats[entry.id]), inventoryName,
+            }),
+            status: statuses[entry.id] ? {
+              ...statuses[entry.id], indexStats: stats,
+            } : (statuses[node.id] ? {
+              ...statuses[node.id], id: entry.id, name: entry.label ?? entry.name, root: entry.location, indexStats: entry.indexStats,
+            } : undefined),
+          },
+          selected: node.id === selectedDirectory?.node.id && entry.path === selectedDirectory.entry.path,
+          ariaLabel: `子目录：${entry.path}`,
+        });
+        directoryEdges.push({
+          ...directoryEdgeDefaults,
+          id,
+          source: entry.parentPath ? directoryId(node.id, entry.parentPath) : node.id,
+          target: id,
+          targetHandle: 'parent',
+        });
+      }
+    }
+    return { layoutNodes: nodes, directoryEdges, layoutGroups };
+  }, [graph.nodes, selectedNodeId, selectedDirectory, statuses, connectionsByNode, baiduAppNames,
+    directoryTopologies, expandedDirectories, toggleBranch, discoverDirectories, focusBranchId, tasksByNode, taskStatusKnown, listingStats]);
 
-  // Without its last measurement, React Flow hides a node and drops its edge
-  // handles until it measures the card again.
+  // Reuse measurements across renders so React Flow keeps handles mounted.
   const measuredNodes = useMemo(() => layoutNodes.map((node) => {
     const measured = nodeMeasurements[node.id];
+    if (node.data.directory && measured?.height !== DIRECTORY_CARD_HEIGHT) return node;
     return measured ? { ...node, measured } : node;
   }), [layoutNodes, nodeMeasurements]);
 
+  const rootPositions = useMemo(() => new Map(layoutNodes
+    .filter((node) => !node.data.directory).map((node) => [node.id, node.position])), [layoutNodes]);
+
   const flowNodes = useMemo(() => measuredNodes.map((node) => {
+    if (node.data.directoryRootId) {
+      const root = node.data.directoryRootId;
+      const rootMotion = nodeMotion[root];
+      const rootPosition = rootPositions.get(root);
+      return rootMotion && rootPosition ? {
+        ...node,
+        position: {
+          x: node.position.x + rootMotion.position.x - rootPosition.x,
+          y: node.position.y + rootMotion.position.y - rootPosition.y,
+        },
+      } : node;
+    }
     const motion = nodeMotion[node.id];
     return motion ? { ...node, ...motion } : node;
-  }), [measuredNodes, nodeMotion]);
+  }), [measuredNodes, nodeMotion, rootPositions]);
 
-  const flowEdges = useMemo<SyncEdge[]>(() => {
+  const flowEdges = useMemo<Edge[]>(() => {
     const names = new Map(graph.nodes.map((node) => [node.id, node.name]));
     const running = new Set(tasks.filter((task) => task.state === 'running').map((task) => task.edgeId));
-    return graph.edges.map((edge) => {
+    const syncEdges: SyncEdge[] = graph.edges.map((edge) => {
       const direction = `${names.get(edge.sourceId) ?? edge.sourceId} → ${names.get(edge.targetId) ?? edge.targetId}`;
       return {
         id: edge.id,
@@ -471,7 +1118,8 @@ function App() {
         className: edge.enabled ? 'flow-edge-active' : 'flow-edge-disabled',
       };
     });
-  }, [graph.edges, graph.nodes, tasks, selectedEdgeId, selectEdge]);
+    return [...directoryEdges, ...syncEdges];
+  }, [graph.edges, graph.nodes, tasks, selectedEdgeId, selectEdge, directoryEdges]);
 
   const run = async (operation: () => Promise<void>, success?: string) => {
     setWorking(true);
@@ -487,7 +1135,7 @@ function App() {
 
   const connectNodes = (connection: Connection) => {
     const { source, target } = connection;
-    if (!source || !target || working) return;
+    if (!source || !target || working || source.startsWith('dir/') || target.startsWith('dir/')) return;
     void run(async () => {
       const { edge, task, revision } = await api.createEdge({ sourceId: source, targetId: target });
       setGraph((current) => ({
@@ -536,15 +1184,8 @@ function App() {
   const saveNodePosition = useCallback(async (nodeId: string, position: XYPosition) => {
     const node = graph.nodes.find((item) => item.id === nodeId);
     if (!node) return;
-    const layout = node.metadata.layout && typeof node.metadata.layout === 'object'
-      ? node.metadata.layout as Record<string, unknown>
-      : {};
-    const metadata = {
-      ...node.metadata,
-      layout: { ...layout, position },
-    };
     try {
-      const result = await api.updateNode(nodeId, { metadata });
+      const result = await writeNodePosition(node, position);
       setGraph((current) => ({
         ...current,
         revision: Math.max(current.revision, result.revision),
@@ -563,6 +1204,47 @@ function App() {
       });
     }
   }, [graph.nodes, loadGraph, notify]);
+
+  const organizeGraph = () => run(async () => {
+    const gap = NODE_CARD_GAP + 32;
+    const margin = 72;
+    const targetWidth = Math.max(
+      2 * NODE_CARD_WIDTH + gap,
+      Math.sqrt(layoutGroups.reduce((area, { width, height }) => area + (width + gap) * (height + gap), 0) * 1.4),
+    );
+    let x = margin;
+    let y = margin;
+    let rowHeight = 0;
+    const changes: { node: GraphNode; position: XYPosition }[] = [];
+    for (const { node, width, height } of [...layoutGroups].sort((a, b) => compareGraphNodes(a.node, b.node))) {
+      if (x > margin && x - margin + width > targetWidth) {
+        x = margin;
+        y += rowHeight + gap;
+        rowHeight = 0;
+      }
+      const position = { x, y: y + (height - NODE_CARD_HEIGHT) / 2 };
+      const stored = storedNodePosition(node);
+      if (stored?.x !== position.x || stored.y !== position.y) changes.push({ node, position });
+      x += width + gap;
+      rowHeight = Math.max(rowHeight, height);
+    }
+    if (!changes.length) return;
+    const results = await Promise.allSettled(changes.map(({ node, position }) => writeNodePosition(node, position)));
+    const updated = new Map<string, GraphNode>();
+    let revision = 0;
+    for (const result of results) {
+      if (result.status !== 'fulfilled') continue;
+      updated.set(result.value.node.id, result.value.node);
+      revision = Math.max(revision, result.value.revision);
+    }
+    setGraph((current) => ({
+      ...current,
+      revision: Math.max(current.revision, revision),
+      nodes: current.nodes.map((node) => updated.get(node.id) ?? node),
+    }));
+    const failed = results.length - updated.size;
+    if (failed) throw new Error(`${failed} 个节点的位置未能保存，可重新整理`);
+  });
 
   const deleteSelection = () => {
     if (selectedNode) {
@@ -588,16 +1270,29 @@ function App() {
   };
 
   const meta = VIEW_META[view];
-  const hasOwnRefresh = view === 'files' || view === 'tags';
+  const PageIcon = meta.icon;
+  const hasOwnRefresh = viewingTasks || view === 'files' || view === 'tags' || view === 'authorization';
   const refreshWorkspace = () => {
     if (view === 'files') setCatalogRefresh((value) => value + 1);
     else if (view === 'tags') setTagsRefresh((value) => value + 1);
-    else void refreshAll();
+    else if (view === 'authorization') setAuthorizationRefresh((value) => value + 1);
+    else if (viewingTasks) setBackgroundTaskRefresh((value) => value + 1);
+    else {
+      if (view === 'graph') {
+        for (const node of graph.nodes) {
+          if (node.enabled && (!Object.hasOwn(directoryTopologies, node.id) || expandedDirectories.has(node.id))) {
+            discoverDirectories(node.id);
+          }
+        }
+      }
+      void refreshAll();
+    }
   };
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${sidebarOpen ? 'is-open' : ''}`}>
+      {sidebarOpen && <button type="button" className="mobile-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />}
+      <aside id="app-navigation" className={`sidebar ${sidebarOpen ? 'is-open' : ''}`}>
         <div className="brand">
           <span className="brand-mark"><Layers3 size={19} /></span>
           <div><strong>Cubby</strong><span>影格 · 存储编排控制台</span></div>
@@ -607,11 +1302,11 @@ function App() {
             const item = VIEW_META[id];
             const Icon = item.icon;
             const count = id === 'graph' ? graph.nodes.length
-              : id === 'sync' ? tasks.filter((task) => task.state !== 'completed').length
-                : id === 'duplicates' ? duplicates.length
-                  : undefined;
+              : id === 'tasks' ? backgroundTasks?.filter((task) =>
+                task.type !== 'transfer' && ['running', 'pending'].includes(task.state)).length || undefined
+                : undefined;
             return (
-              <button key={id} className={view === id ? 'is-active' : ''} onClick={() => changeView(id)}>
+              <button key={id} className={view === id ? 'is-active' : ''} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
                 <Icon size={18} /><span>{item.label}</span>
                 {count !== undefined && <small>{count}</small>}
               </button>
@@ -626,80 +1321,173 @@ function App() {
 
       <main className="main-shell">
         <header className="topbar">
-          <button className="icon-button mobile-menu" onClick={() => setSidebarOpen((value) => !value)} title="打开导航">
+          <button className="icon-button mobile-menu" onClick={() => setSidebarOpen((value) => !value)}
+            aria-label={sidebarOpen ? '关闭导航' : '打开导航'} aria-expanded={sidebarOpen} aria-controls="app-navigation">
             <Menu size={20} />
           </button>
+          <span className="page-icon"><PageIcon size={21} aria-hidden="true" /></span>
           <div className="page-heading">
-            <span>{meta.detail}</span>
             <h1>{meta.title}</h1>
+            <span>{meta.detail}</span>
           </div>
-          <div className="topbar-actions">
-            <button className="icon-button" onClick={refreshWorkspace} disabled={loading && !hasOwnRefresh} title="刷新数据">
+          {view !== 'cleanup' && <div className="topbar-actions">
+            <button className="icon-button" onClick={refreshWorkspace} disabled={loading && !hasOwnRefresh}
+              title={viewingTasks ? '刷新后台任务' : '刷新数据'} aria-label={viewingTasks ? '刷新后台任务' : '刷新数据'}>
               <RefreshCw size={18} className={loading && !hasOwnRefresh ? 'spin' : ''} />
             </button>
             {view === 'graph' && (
-              <button className="primary-button" onClick={() => setNodeDialog(true)}>
+              <button className="primary-button" onClick={() => { setVolumeForNode(null); setNodeDialog(true); }}>
                 <CirclePlus size={17} />新建节点
               </button>
             )}
-          </div>
+          </div>}
         </header>
 
-        <section className={`workspace view-${view}`}>
+        <section className={`workspace view-${view}`} key={view}>
           {view === 'files' ? (
             <CatalogWorkspace refreshVersion={catalogRefresh} />
           ) : view === 'tags' ? (
             <MediaTagsWorkspace refreshVersion={tagsRefresh} />
+          ) : view === 'authorization' ? (
+            <AuthorizationWorkspace
+              refreshVersion={authorizationRefresh}
+              onViewNode={(id) => {
+                setSelectedEdgeId(null);
+                setSelectedDirectory(null);
+                setSelectedNodeId(id);
+                changeView('graph');
+              }}
+              onUseVolume={(volume) => {
+                setVolumeForNode(volume);
+                setNodeDialog(true);
+              }}
+            />
           ) : loading ? (
-            <div className="loading-state"><LoaderCircle className="spin" size={26} /><span>正在读取工作区</span></div>
+            <WorkspaceState kind="loading" title="正在读取工作区…" variant="fill" />
           ) : view === 'graph' ? (
             <GraphWorkspace
               graph={graph}
               nodes={flowNodes}
               edges={flowEdges}
+              statuses={statuses}
+              directories={directoryTopologies}
               selectedNode={selectedNode}
+              selectedDirectory={selectedDirectory}
+              locateTarget={locateTarget}
+              onLocated={onLocated}
+              focusBranchId={focusBranchId}
+              onFocusedBranch={onFocusedBranch}
               selectedEdge={selectedEdge}
               selectedTask={selectedTask}
-              status={selectedNode ? statuses[selectedNode.id] : undefined}
+              status={selectedNode ? statuses[selectedNode.id] : selectedDirectory ? statuses[selectedDirectory.entry.id] : undefined}
+              inventoryRunning={selectedTree?.state === 'running'}
+              inventory={selectedInventory}
+              inventoryVersion={selectedInventoryVersion}
+              backgroundTasks={backgroundTasks}
               working={working}
               onConnect={connectNodes}
               onNodesChange={changeCanvasNodes}
               onNodeDragStop={saveNodePosition}
-              onSelectNode={(id) => { setSelectedNodeId(id); setSelectedEdgeId(null); }}
+              onOrganize={organizeGraph}
+              hasExpandedDirectories={expandedDirectories.size > 0}
+              onCollapseDirectories={() => {
+                setExpandedDirectories(new Set());
+                setFocusBranchId(null);
+                setLocateTarget(null);
+                setSelectedDirectory(null);
+              }}
+              onSelectNode={({ data }) => {
+                const owner = data.directory ? graph.nodes.find((item) => item.id === data.directoryRootId) : data.node;
+                if (owner) {
+                  setFocusBranchId(null);
+                  setLocateTarget(null);
+                  selectGraphNode(owner, data.directory);
+                }
+              }}
+              onLocateNode={locateGraphNode}
               onSelectEdge={selectEdge}
-              onPaneClick={() => { setSelectedNodeId(null); setSelectedEdgeId(null); }}
+              onPaneClick={() => { setSelectedNodeId(null); setSelectedDirectory(null); setSelectedEdgeId(null); }}
               onDelete={deleteSelection}
               onAdd={() => setNodeDialog(true)}
               onRefresh={loadGraph}
               onIndexLoaded={updateNodeIndexStats}
+              onContentLoaded={updateNodeListingStats}
+              onAnalysisStarted={refreshDirectoryStats}
               onNodeSaved={async (id, previousId) => {
                 await loadGraph({ from: previousId, to: id });
                 if (id !== previousId) {
-                  await Promise.all([
-                    api.syncTasks().then(({ tasks: rows }) => setTasks(rows)),
-                    api.duplicates().then(({ groups }) => setDuplicates(groups)),
-                  ]);
+                  setTasks((await api.syncTasks()).tasks);
                 }
               }}
               run={run}
             />
-          ) : view === 'sync' ? (
-            <SyncWorkspace
-              tasks={tasks}
+          ) : view === 'tasks' ? (
+            <BackgroundTaskWorkspace
+              tasks={backgroundTasks}
+              visible={visibleBackgroundTasks ?? []}
+              stale={backgroundTaskError}
+              filter={backgroundTaskFilter}
+              onFilterChange={setBackgroundTaskFilter}
               graph={graph}
-              onOpenGraph={() => changeView('graph')}
-              onRefresh={async () => setTasks((await api.syncTasks()).tasks)}
+              directories={directoryTopologies}
+              onLocateNode={(node, entry) => {
+                locateGraphNode(node, entry);
+                changeView('graph');
+              }}
+              onTransferUpdated={async (task) => {
+                setTasks((rows) => rows.map((row) => row.id === task.id ? task : row));
+                setBackgroundTaskRefresh((value) => value + 1);
+              }}
               run={run}
             />
           ) : (
-            <DuplicateWorkspace
-              groups={duplicates}
-              onRefresh={() => run(async () => {
-                const response = await api.refreshDuplicates();
-                setDuplicates(response.groups);
-              }, '重复文件检查已完成')}
-              working={working}
-            />
+            <CleanupWorkspace category={cleanupTab} onChange={setCleanupTab} revision={cleanupRevision} onDeleted={() => {
+              setCleanupRevision((value) => value + 1);
+              setDirectoryRefresh((value) => value + 1);
+              setCatalogRefresh((value) => value + 1);
+              setTagsRefresh((value) => value + 1);
+            }}>
+              <DuplicateWorkspace
+                result={duplicateResult}
+                checking={duplicateChecking}
+                nodeId={duplicateNodeId}
+                mediaType={duplicateMediaType}
+                onMediaTypeChange={setDuplicateMediaType}
+                onCached={setDuplicateResult}
+                onNodeChange={(id) => {
+                  setDuplicateNodeId(id);
+                  setDuplicateResult(null);
+                  try { localStorage.setItem('cubby.duplicateNodeId', id); } catch { /* Storage is optional. */ }
+                }}
+                onRefresh={() => run(async () => {
+                  setDuplicateChecking(true);
+                  try {
+                    setDuplicateResult(await api.refreshDuplicates(duplicateNodeId, duplicateMediaType));
+                  } finally {
+                    setDuplicateChecking(false);
+                    setBackgroundTaskRefresh((value) => value + 1);
+                  }
+                }, '重复文件检查已完成')}
+                onPage={(snapshot, offset) => run(async () => {
+                  try {
+                    setDuplicateResult(await api.duplicatePage(snapshot, offset, duplicateMediaType));
+                  } catch (error) {
+                    if (!(error instanceof ApiRequestError) || error.status !== 409) throw error;
+                    setDuplicateResult(await api.cachedDuplicates(duplicateNodeId, duplicateMediaType));
+                  }
+                })}
+                onCleaned={(page, deletedCount) => {
+                  setDuplicateResult(page);
+                  if (deletedCount) {
+                    setCleanupRevision((value) => value + 1);
+                    setDirectoryRefresh((value) => value + 1);
+                    setCatalogRefresh((value) => value + 1);
+                    setTagsRefresh((value) => value + 1);
+                  }
+                }}
+                working={working}
+              />
+            </CleanupWorkspace>
           )}
         </section>
       </main>
@@ -707,13 +1495,30 @@ function App() {
       <NewNodeDialog
         open={nodeDialog}
         working={working}
+        volume={volumeForNode}
         onClose={() => setNodeDialog(false)}
+        onOpenAuthorization={() => {
+          setNodeDialog(false);
+          changeView('authorization');
+        }}
         onCreated={async (node, config) => {
           await run(async () => {
             const result = await api.createNode(node, config);
-            await loadGraph();
-            setSelectedNodeId(result.node.id);
+            setGraph((current) => ({
+              ...current,
+              revision: Math.max(current.revision, result.revision),
+              nodes: current.nodes.some((item) => item.id === result.node.id)
+                ? current.nodes : [...current.nodes, result.node],
+            }));
+            setStatuses((current) => ({ ...current, [result.node.id]: result.status }));
+            setExpandedDirectories((current) => new Set(current).add(result.node.id));
+            setDirectoryRefresh((value) => value + 1);
+            setFocusBranchId(result.node.id);
+            setSelectedEdgeId(null);
+            setSelectedDirectory(null);
+            setSelectedNodeId(null);
             setNodeDialog(false);
+            changeView('graph');
           }, '节点已创建');
         }}
       />
@@ -813,54 +1618,217 @@ function GraphWorkspace({
   graph,
   nodes,
   edges,
+  statuses,
+  directories,
   selectedNode,
+  selectedDirectory,
+  locateTarget,
+  onLocated,
+  focusBranchId,
+  onFocusedBranch,
   selectedEdge,
   selectedTask,
   status,
+  inventoryRunning,
+  inventory,
+  inventoryVersion,
+  backgroundTasks,
   working,
   onConnect,
   onNodesChange,
   onNodeDragStop,
+  onOrganize,
+  hasExpandedDirectories,
+  onCollapseDirectories,
   onSelectNode,
+  onLocateNode,
   onSelectEdge,
   onPaneClick,
   onDelete,
   onAdd,
   onRefresh,
   onIndexLoaded,
+  onContentLoaded,
+  onAnalysisStarted,
   onNodeSaved,
   run,
 }: {
   graph: GraphSnapshot;
   nodes: CanvasNode[];
-  edges: SyncEdge[];
+  edges: Edge[];
+  statuses: Record<string, NodeStatus>;
+  directories: Record<string, DirectoryTopology>;
   selectedNode: GraphNode | null;
+  selectedDirectory: { node: GraphNode; entry: DirectoryEntry } | null;
+  locateTarget: string | null;
+  onLocated: (id: string) => void;
+  focusBranchId: string | null;
+  onFocusedBranch: () => void;
   selectedEdge: GraphEdge | null;
   selectedTask?: SyncTask;
   status?: NodeStatus;
+  inventoryRunning: boolean;
+  inventory: ReturnType<typeof inventoryActivity>;
+  inventoryVersion: string;
+  backgroundTasks: BackgroundTask[] | null;
   working: boolean;
   onConnect: (connection: Connection) => void;
   onNodesChange: (changes: CanvasNodeChange[]) => void;
   onNodeDragStop: (nodeId: string, position: XYPosition) => Promise<void>;
-  onSelectNode: (id: string) => void;
+  onOrganize: () => Promise<void>;
+  hasExpandedDirectories: boolean;
+  onCollapseDirectories: () => void;
+  onSelectNode: (node: CanvasNode) => void;
+  onLocateNode: (node: GraphNode, entry?: DirectoryEntry) => void;
   onSelectEdge: (id: string) => void;
   onPaneClick: () => void;
   onDelete: () => void;
   onAdd: () => void;
   onRefresh: () => Promise<GraphSnapshot>;
   onIndexLoaded: (database: NodeDatabase) => void;
+  onContentLoaded: (content: NodeContent) => void;
+  onAnalysisStarted: () => void;
   onNodeSaved: (id: string, previousId: string) => Promise<void>;
   run: (operation: () => Promise<void>, success?: string) => Promise<void>;
 }) {
+  const [flow, setFlow] = useState<ReactFlowInstance<CanvasNode, Edge> | null>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [fitRequested, setFitRequested] = useState(false);
+  const [organizing, setOrganizing] = useState(false);
+  const fittedFlow = useRef<typeof flow>(null);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const measure = () => {
+      const { clientWidth: width, clientHeight: height } = canvas;
+      setCanvasSize((size) => size.width === width && size.height === height ? size : { width, height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+  const overviewBounds = useMemo(() => {
+    if (!nodes.length) return null;
+    const toggles = new Set(edges.filter(({ type, source, target }) => type === 'directory' && source === target)
+      .map(({ source }) => source));
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const node of nodes) {
+      const { x, y, width, height } = canvasCardBounds(node);
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + width + (toggles.has(node.id) ? DIRECTORY_TOGGLE_CLEARANCE : 0));
+      bottom = Math.max(bottom, y + height);
+    }
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }, [nodes, edges]);
+  const overviewForSize = useCallback((width: number, height: number) => overviewBounds && width && height
+    ? getViewportForBounds(overviewBounds, width, height, 0, 1.15,
+      { top: width <= 580 ? '22%' : '13%', bottom: '11%', x: '7%' })
+    : null, [overviewBounds]);
+  const overview = overviewForSize(canvasSize.width, canvasSize.height);
+  const fitOverview = useCallback((animate: boolean) => {
+    const canvas = canvasRef.current;
+    if (!flow || !canvas) return;
+    const viewport = overviewForSize(canvas.clientWidth, canvas.clientHeight);
+    if (!viewport) return;
+    const duration = animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 240 : 0;
+    void flow.setViewport(viewport, { duration });
+  }, [flow, overviewForSize]);
+  useEffect(() => {
+    if (!flow || !overviewBounds || locateTarget || (fittedFlow.current === flow && !fitRequested)) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        fittedFlow.current = flow;
+        if (!fitRequested) {
+          fitOverview(false);
+          return;
+        }
+        // Let the canvas settle after the directory inspector changes the grid.
+        frame = requestAnimationFrame(() => {
+          fitOverview(true);
+          setFitRequested(false);
+        });
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [flow, overviewBounds, fitOverview, fitRequested, locateTarget]);
+  const hasDirectoryMap = nodes.some(({ data }) => Boolean(data.directory));
+  const isChildEdge = (edge: Edge) => edge.type === 'directory' && edge.source !== edge.target;
+  const hasChildren = edges.some((edge) => edge.source === focusBranchId && isChildEdge(edge));
+  const branchToggle = edges.find((edge): edge is DirectoryEdge =>
+    edge.type === 'directory' && edge.source === focusBranchId && edge.target === edge.source);
+  const waitingForChildren = Boolean(branchToggle?.data?.toggle?.discovering) && !hasChildren;
+  useLayoutEffect(() => {
+    if (!flow || !locateTarget) return;
+    const node = nodes.find(({ id }) => id === locateTarget);
+    if (!node) return;
+    const frame = requestAnimationFrame(() => {
+      const canvas = canvasRef.current;
+      if (!canvas?.clientWidth || !canvas.clientHeight) return;
+      const bounds = canvasCardBounds(node);
+      const viewport = getViewportForBounds(bounds, canvas.clientWidth, canvas.clientHeight, 0.16, 0.95, 0.26);
+      const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 250;
+      fittedFlow.current = flow;
+      void flow.setViewport(viewport, { duration });
+      onLocated(locateTarget);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [flow, locateTarget, nodes, onLocated, canvasSize]);
+  useEffect(() => {
+    if (!flow || !focusBranchId || waitingForChildren) return;
+    const frame = requestAnimationFrame(() => {
+      const ids = new Set([focusBranchId]);
+      for (const edge of flow.getEdges()) {
+        if (edge.source === focusBranchId && isChildEdge(edge)) ids.add(edge.target);
+        if (ids.size >= 4) break;
+      }
+      const focused = flow.getNodes().filter(({ id }) => ids.has(id));
+      if (focused.length) {
+        const bounds = flow.getNodesBounds(focused);
+        const { x, y, zoom } = flow.getViewport();
+        const canvas = canvasRef.current?.querySelector('.react-flow');
+        const visible = canvas && bounds.x * zoom + x >= 24 && bounds.y * zoom + y >= 24
+          && (bounds.x + bounds.width) * zoom + x <= canvas.clientWidth - 24
+          && (bounds.y + bounds.height) * zoom + y <= canvas.clientHeight - 24;
+        if (!visible) void flow.fitView({ nodes: focused, duration: 220, padding: 0.17, maxZoom: 0.95 });
+      }
+      onFocusedBranch();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [flow, focusBranchId, onFocusedBranch, waitingForChildren]);
   return (
     <div className="graph-layout">
-      <div className="graph-canvas">
+      <div className="graph-canvas" ref={canvasRef}>
         <div className="graph-toolbar">
           <div className="graph-legend">
             <span>来源 <ArrowRight size={19} aria-hidden="true" /> 目标</span>
             <span className="graph-legend-caption">同步方向</span>
+            {hasDirectoryMap && (
+              <span className="graph-directory-legend"><i aria-hidden="true" />父子目录</span>
+            )}
           </div>
-          <button className="ghost-button" onClick={onAdd}><CirclePlus size={16} />添加节点</button>
+          {nodes.length > 0 && <GraphNodeSearch nodes={graph.nodes} statuses={statuses} directories={directories}
+            onLocate={onLocateNode} />}
+          <div className="graph-toolbar-actions">
+            {nodes.length > 0 && <button type="button" className="ghost-button graph-collapse-button"
+              title="收起全部子节点" aria-label="收起全部子节点" disabled={!hasExpandedDirectories}
+              onClick={() => {
+                onCollapseDirectories();
+                setFitRequested(true);
+              }}>
+              <ListCollapse size={16} aria-hidden="true" /><span>收起全部子节点</span>
+            </button>}
+            {nodes.length > 0 && <button className="ghost-button" title="整理视图" aria-label="整理视图" disabled={working || organizing}
+              onClick={async () => {
+                setOrganizing(true);
+                try { await onOrganize(); setFitRequested(true); }
+                finally { setOrganizing(false); }
+              }}>
+              <LayoutGrid size={16} aria-hidden="true" /><span>整理视图</span>
+            </button>}
+          </div>
         </div>
         {nodes.length ? (
           <ReactFlow
@@ -868,27 +1836,32 @@ function GraphWorkspace({
             edges={edges}
             nodeTypes={nodeTypes}
             edgeTypes={edgeTypes}
+            onInit={setFlow}
             onConnect={onConnect}
             onNodesChange={onNodesChange}
             onNodeDragStop={(_, node) => void onNodeDragStop(node.id, node.position)}
-            onNodeClick={(_, node) => onSelectNode(node.id)}
-            onEdgeClick={(_, edge) => onSelectEdge(edge.id)}
+            onNodeClick={(_, node) => onSelectNode(node)}
+            onEdgeClick={(_, edge) => { if (edge.type === 'syncTask') onSelectEdge(edge.id); }}
             onPaneClick={onPaneClick}
-            nodesDraggable
-            fitView
-            fitViewOptions={{ padding: 0.25 }}
-            minZoom={0.16}
+            nodesDraggable={!organizing}
+            panOnScroll
+            zoomOnScroll={false}
+            minZoom={Math.min(0.16, overview?.zoom ?? 0.16)}
             maxZoom={1.5}
             proOptions={{ hideAttribution: true }}
           >
             <Background color="#cfd2ca" gap={24} size={1} variant={BackgroundVariant.Dots} />
-            <Controls showInteractive={false} />
+            <Controls showInteractive={false} showFitView={false}>
+              <ControlButton title="适应视图" aria-label="适应视图" onClick={() => fitOverview(true)}>
+                <Expand aria-hidden="true" />
+              </ControlButton>
+            </Controls>
           </ReactFlow>
         ) : (
-          <EmptyState
+          <WorkspaceState variant="fill"
             icon={Network}
             title="还没有存储节点"
-            detail="创建第一个文件夹或网盘节点"
+            detail="添加第一个存储来源"
             action={<button className="primary-button" onClick={onAdd}><CirclePlus size={16} />新建节点</button>}
           />
         )}
@@ -896,14 +1869,31 @@ function GraphWorkspace({
 
       <InspectorResizeHandle />
       <aside id="graph-inspector" className="inspector">
-        {selectedNode ? (
+        {selectedNode || selectedDirectory ? (
           <NodeInspector
-            key={selectedNode.id}
-            node={selectedNode}
+            key={selectedNode?.id ?? selectedDirectory!.entry.id}
+            node={selectedNode ?? asDirectoryNode(selectedDirectory!.node, selectedDirectory!.entry)}
+            directory={Boolean(selectedDirectory)}
             status={status}
+            inventoryRunning={inventoryRunning}
+            inventory={inventory}
+            inventoryVersion={inventoryVersion}
+            backgroundTasks={backgroundTasks}
             working={working}
+            onLocate={() => {
+              if (selectedDirectory) {
+                onLocateNode(selectedDirectory.node, selectedDirectory.entry);
+              } else if (selectedNode) {
+                onLocateNode(selectedNode);
+              }
+              if (window.matchMedia('(max-width: 760px)').matches) {
+                canvasRef.current?.scrollIntoView({ block: 'start' });
+              }
+            }}
             onRefresh={onRefresh}
             onIndexLoaded={onIndexLoaded}
+            onContentLoaded={onContentLoaded}
+            onAnalysisStarted={onAnalysisStarted}
             onSaved={onNodeSaved}
             onDelete={onDelete}
             run={run}
@@ -911,11 +1901,7 @@ function GraphWorkspace({
         ) : selectedEdge ? (
           <SyncTaskInspector edge={selectedEdge} task={selectedTask} graph={graph} working={working} onDelete={onDelete} />
         ) : (
-          <div className="inspector-placeholder">
-            <Network size={24} strokeWidth={1.4} />
-            <strong>选择节点或连线</strong>
-            <span>属性与操作会显示在这里</span>
-          </div>
+          <WorkspaceState variant="fill" icon={Network} title="选择节点或连线" />
         )}
       </aside>
     </div>
@@ -933,7 +1919,7 @@ function SyncTaskInspector({ edge, task, graph, working, onDelete }: {
   return (
     <div className="inspector-content">
       <div className="inspector-kicker">节点连线</div>
-      <div className="inspector-title"><GitBranch size={19} /><h2>同步任务详情</h2></div>
+      <div className="inspector-title"><GitBranch size={19} /><h2>传输任务详情</h2></div>
       {task ? (
         <dl className="property-list">
           <div><dt>状态</dt><dd><span className={`status-chip state-${task.state}`}><i />{stateLabel(task.state)}</span></dd></div>
@@ -947,7 +1933,7 @@ function SyncTaskInspector({ edge, task, graph, working, onDelete }: {
           {Object.entries(task.progress).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}
           {task.error && <div><dt>错误</dt><dd>{String(task.error.message || JSON.stringify(task.error))}</dd></div>}
         </dl>
-      ) : <p className="muted">暂未读取到此连线的同步任务，可以刷新数据后重试。</p>}
+      ) : <p className="muted">暂未读取到此连线的传输任务，可以刷新数据后重试。</p>}
       <dl className="property-list">
         <div><dt>同步模式</dt><dd>{edge.policy.mode === 'append' ? '仅追加' : edge.policy.mode}</dd></div>
         <div><dt>重复文件</dt><dd>{edge.policy.duplicate === 'skip' ? '跳过' : '报错'}</dd></div>
@@ -960,19 +1946,35 @@ function SyncTaskInspector({ edge, task, graph, working, onDelete }: {
 
 function NodeInspector({
   node,
+  directory,
   status,
+  inventoryRunning,
+  inventory,
+  inventoryVersion,
+  backgroundTasks,
   working,
+  onLocate,
   onRefresh,
   onIndexLoaded,
+  onContentLoaded,
+  onAnalysisStarted,
   onSaved,
   onDelete,
   run,
 }: {
   node: GraphNode;
+  directory: boolean;
   status?: NodeStatus;
+  inventoryRunning: boolean;
+  inventory: ReturnType<typeof inventoryActivity>;
+  inventoryVersion: string;
+  backgroundTasks: BackgroundTask[] | null;
   working: boolean;
+  onLocate: () => void;
   onRefresh: () => Promise<GraphSnapshot>;
   onIndexLoaded: (database: NodeDatabase) => void;
+  onContentLoaded: (content: NodeContent) => void;
+  onAnalysisStarted: () => void;
   onSaved: (id: string, previousId: string) => Promise<void>;
   onDelete: () => void;
   run: (operation: () => Promise<void>, success?: string) => Promise<void>;
@@ -984,71 +1986,45 @@ function NodeInspector({
   const [root, setRoot] = useState(status?.root || '');
   const [content, setContent] = useState<NodeContent | null>(null);
   const [database, setDatabase] = useState<NodeDatabase | null>(null);
+  const [pageIndex, setPageIndex] = useState<NodeDatabase | null>(null);
+  const [pageStarts, setPageStarts] = useState([0]);
+  const [publishing, setPublishing] = useState(false);
   const [panelLoading, setPanelLoading] = useState(true);
   const [panelError, setPanelError] = useState('');
+  const [downloadPhotosOriginal, setDownloadPhotosOriginal] = useState(false);
+  const [selectedPhoto, setSelectedPhoto] = useState<CatalogFile | null>(null);
+  const photos = node.type === 'photos';
+  const panelRequest = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
   const [analyses, setAnalyses] = useState<MediaAnalyses>({ image: null, video: null });
   const [analysisApiReady, setAnalysisApiReady] = useState(false);
   const [legacyAnalysis, setLegacyAnalysis] = useState<MediaAnalysisStatus | null>(null);
   const analyzing = legacyAnalysis?.state === 'running'
     || Object.values(analyses).some((analysis) => analysis?.state === 'running');
-  const pendingTypes = useMemo(() => new Set(database?.files
-    .filter((file) => file.mediaType && !file.index.clipVectors)
-    .map((file) => file.mediaType)), [database]);
+  const pendingTypes = new Set(database?.pendingMediaTypes);
 
-  const loadFilePanel = useCallback(async (path?: string) => {
+  const loadFilePanel = useCallback(async (path?: string, starts = [0], save = true, cached = false) => {
+    const request = ++panelRequest.current;
+    const isCurrent = () => panelRequest.current === request;
     setPanelLoading(true);
     setPanelError('');
     try {
-      let nextDatabase: NodeDatabase | null = null;
-      try {
-        nextDatabase = await api.nodeDatabase(node.id);
-        setDatabase(nextDatabase);
-        onIndexLoaded(nextDatabase);
-      } catch {
-        nextDatabase = null;
-      }
-      try {
-        setContent(await api.nodeContent(node.id, path));
-      } catch (contentError) {
-        if (!nextDatabase) throw contentError;
-        const parentOf = (value: string) => {
-          const separator = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-          if (separator < 0) return '';
-          return value.slice(0, separator);
-        };
-        const shallowestPath = [...nextDatabase.files]
-          .sort((left, right) => left.path.split(/[\\/]/).length - right.path.split(/[\\/]/).length)[0]
-          ?.path;
-        const rootPath = node.type === 'baidu'
-          ? status?.root || (shallowestPath ? parentOf(shallowestPath) : '')
-          : '';
-        const currentPath = path ?? rootPath;
-        setContent({
-          nodeId: node.id,
-          root: rootPath,
-          path: currentPath,
-          hasMore: false,
-          entries: nextDatabase.files
-            .filter((file) => parentOf(file.path) === currentPath)
-            .map((file) => ({
-              id: file.id,
-              path: file.path,
-              name: file.name,
-              kind: file.kind,
-              size: file.size,
-              modifiedAt: file.modifiedAt,
-              md5: file.md5,
-              mediaType: file.mediaType,
-              thumbnailUrl: null,
-            })),
-        });
-      }
+      const nextContent = await api.nodeContent(node.id, path, starts[starts.length - 1], save, cached);
+      if (!isCurrent()) return;
+      setContent((previous) => !save && previous?.path === nextContent.path && !nextContent.inventoryTaskId
+        ? { ...nextContent, inventoryTaskId: previous.inventoryTaskId } : nextContent);
+      setPageStarts(starts);
+      setPageIndex(null);
+      if (listRef.current) listRef.current.scrollTop = 0;
+      onContentLoaded(nextContent);
     } catch (error) {
-      setPanelError(error instanceof Error ? error.message : '无法读取节点文件与媒体分析数据');
+      if (isCurrent()) setPanelError(error instanceof Error && error.name === 'TimeoutError'
+        ? '目录读取超时，请刷新重试。'
+        : error instanceof Error ? error.message : '无法读取节点文件');
     } finally {
-      setPanelLoading(false);
+      if (isCurrent()) setPanelLoading(false);
     }
-  }, [node.id, node.type, onIndexLoaded, status?.root]);
+  }, [node.id, onContentLoaded]);
 
   useEffect(() => {
     setName(node.name);
@@ -1056,7 +2032,36 @@ function NodeInspector({
     setRoot(status?.root || '');
   }, [node.name, node.role, status?.root]);
 
-  useEffect(() => { void loadFilePanel(); }, [loadFilePanel]);
+  useEffect(() => {
+    void loadFilePanel();
+    return () => { panelRequest.current++; };
+  }, [loadFilePanel]);
+  const pageTask = backgroundTasks?.find(({ id }) => id === content?.inventoryTaskId);
+  const taskFinished = pageTask?.state === 'completed' ? pageTask.id : undefined;
+  const [indexRefresh, setIndexRefresh] = useState(0);
+  const refreshPageIndex = () => setIndexRefresh((value) => value + 1);
+  const analysisFinished = Object.values(analyses).map((item) => item?.state).join(':');
+  useEffect(() => {
+    if (!content) return;
+    if (content.inventory) {
+      const legacy = content.inventory;
+      const pendingMediaTypes = [...new Set(legacy.files.flatMap((file) =>
+        file.analysisEligible && file.mediaType && !file.index.clipVectors ? [file.mediaType] : []))];
+      const indexed = { ...legacy, pendingMediaTypes };
+      setPageIndex(indexed);
+      if (indexed.nodeId === node.id) setDatabase(indexed);
+      return;
+    }
+    const controller = new AbortController();
+    const paths = content.entries.map((entry) => node.type === 'folder' && content.path !== content.root ? entry.name : entry.path);
+    void api.nodeContentIndex(content.inventoryNodeId, paths, controller.signal).then((updated) => {
+      if (controller.signal.aborted) return;
+      setPageIndex(updated);
+      if (updated.nodeId === node.id) setDatabase(updated);
+      if (updated.exists) onIndexLoaded(updated);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [analysisFinished, content, indexRefresh, inventoryVersion, node.id, node.type, onIndexLoaded, taskFinished]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1079,23 +2084,15 @@ function NodeInspector({
     return () => { cancelled = true; clearTimeout(timer); };
   }, [analyzing, node.id]);
 
-  useEffect(() => {
-    if (analyzing || !Object.values(analyses).some(Boolean)) return;
-    let cancelled = false;
-    void api.nodeDatabase(node.id).then((updated) => {
-      if (!cancelled) setDatabase(updated);
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [analyses, analyzing, node.id]);
-
   const startAnalysis = (mediaType: keyof MediaAnalyses, retry: boolean) => void run(async () => {
-    const { analysis: next } = await api.startMediaAnalysis(node.id, mediaType, retry);
+    const { analysis: next } = await api.startMediaAnalysis(node.id, mediaType, retry, photos && downloadPhotosOriginal);
+    onAnalysisStarted();
     setAnalyses((previous) => ({ ...previous, [mediaType]: next }));
   });
 
   const save = () => run(async () => {
-    const { node: updated } = await api.updateNode(node.id, { id: id.trim(), name, role });
-    if (node.type === 'folder' && root && root !== status?.root) {
+    const { node: updated } = await api.updateNode(node.id, directory ? { name, role } : { id: id.trim(), name, role });
+    if (!directory && node.type === 'folder' && root && root !== status?.root) {
       await api.configureNode(updated.id, { root });
     }
     await onSaved(updated.id, node.id);
@@ -1104,32 +2101,47 @@ function NodeInspector({
 
   const parentPath = (() => {
     if (!content || content.path === content.root) return null;
-    const separator = Math.max(content.path.lastIndexOf('/'), content.path.lastIndexOf('\\'));
+    const separator = content.path.lastIndexOf('/');
     if (separator < 0) return content.root;
     const parent = content.path.slice(0, separator);
     return parent.length >= content.root.length ? parent : content.root;
   })();
+  const browsingChild = Boolean(content && content.path !== content.root);
+  const visibleDatabase = pageIndex;
   const databaseByPath = useMemo(
-    () => new Map((database?.files || []).map((file) => [file.path, file])),
-    [database],
+    () => new Map((visibleDatabase?.files || []).map((file) => [file.path, file])),
+    [visibleDatabase],
   );
   const connectionState = node.enabled ? status?.state || 'unknown' : 'disabled';
+  const pageTaskError = pageTask && ['failed', 'interrupted'].includes(pageTask.state) ? pageTask.error : content?.inventoryError;
 
   return (
     <div className="inspector-content">
-      <div className="inspector-kicker">{node.type === 'baidu' ? '百度网盘' : '文件夹'}</div>
+      <div className="inspector-kicker">{providerNames[node.type]}</div>
       <div className="inspector-title">
         <span className="provider-badge" data-provider={node.type}><ProviderIcon type={node.type} size={node.type === 'baidu' ? 32 : 19} /></span>
         <div><h2>{node.name}</h2><code>{node.id}</code></div>
+        <button type="button" className="ghost-button inspector-locate" onClick={onLocate} title="在节点图中居中显示">
+          <Crosshair size={15} aria-hidden="true" />定位
+        </button>
         <button className="icon-button" onClick={() => setEditing((value) => !value)} title="编辑节点" aria-expanded={editing}>
           <Settings2 size={17} />
         </button>
       </div>
       <div className={`status-line state-${connectionState}`}>
         <i aria-hidden="true" />
-        <span>{stateLabel(connectionState)} · {roleLabel(node.role)}</span>
+        <span>{stateLabel(connectionState)} · {photos ? '只读' : roleLabel(node.role)}</span>
         {status?.root && <code title={status.root}>{status.root}</code>}
       </div>
+      {photos && node.enabled && connectionState === 'unauthorized' && (
+        <button type="button" className="secondary-button" disabled={working}
+          onClick={() => void run(async () => {
+            const next = await api.systemPhotos(true);
+            if (next.state !== 'ready') throw new Error(next.error);
+            await onRefresh();
+            await loadFilePanel();
+          })}><KeyRound size={15} />授权访问系统图库</button>
+      )}
 
       {editing && (
         <div className="inspector-settings">
@@ -1138,17 +2150,17 @@ function NodeInspector({
           if (!working) void save();
         }}>
           <label><span>名称</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
-          <label><span>节点 ID</span><input required maxLength={128} value={id}
+          <label><span>节点 ID</span><input required readOnly={directory || photos} maxLength={128} value={id}
             autoComplete="off" spellCheck={false} onChange={(event) => setId(event.target.value)} /></label>
           <label><span>角色</span>
-            <select value={role} onChange={(event) => setRole(event.target.value as NodeRole)}>
+            <select value={role} disabled={photos} onChange={(event) => setRole(event.target.value as NodeRole)}>
               <option value="source">输入</option>
               <option value="both">双向</option>
               <option value="sink">输出</option>
             </select>
           </label>
           {node.type === 'folder' && (
-            <label><span>根目录</span><input value={root} onChange={(event) => setRoot(event.target.value)} /></label>
+            <label><span>根目录</span><input readOnly={directory} value={root} onChange={(event) => setRoot(event.target.value)} /></label>
           )}
           <div className="form-actions">
             <button type="button" className="ghost-button" onClick={() => setEditing(false)}>取消</button>
@@ -1162,7 +2174,7 @@ function NodeInspector({
           }, node.enabled ? '节点已停用' : '节点已启用')}>
             {node.enabled ? '停用节点' : '启用节点'}
           </button>
-          <button className="danger-button full-width" onClick={onDelete}><Trash2 size={16} />删除节点</button>
+          {!directory && <button className="danger-button full-width" onClick={onDelete}><Trash2 size={16} />删除节点</button>}
         </div>
         </div>
       )}
@@ -1175,40 +2187,58 @@ function NodeInspector({
               disabled={parentPath === null || panelLoading}
               onClick={() => void loadFilePanel(parentPath || undefined)}
             ><ChevronLeft size={16} /></button>
-            <code title={content?.path || content?.root}>{content?.path || content?.root || '根目录'}</code>
+            <code title={content?.path || content?.root}>{photos ? '系统图库' : content?.path || content?.root || '根目录'}</code>
             <button className="icon-button" title="刷新目录、文件清单与媒体分析结果" disabled={panelLoading} onClick={() => void loadFilePanel(content?.path)}>
               <RefreshCw size={15} className={panelLoading ? 'spin' : ''} />
             </button>
           </div>
-          {database && (
+          {inventory.text && <div className="index-analysis" role={inventory.error ? 'alert' : 'status'}>
+            <strong>{inventory.text}</strong>
+            {inventory.detail && <small>{inventory.detail}</small>}
+            {inventory.error && <small>{inventory.error}</small>}
+          </div>}
+          {pageTask && ['pending', 'running'].includes(pageTask.state) && (
+            <div className="index-analysis" role="status"><strong>正在保存目录清单{pageTask.progress ? ` · ${pageTask.progress.done} 项` : ''}</strong></div>
+          )}
+          {pageTaskError && (
+            <div className="panel-message is-error" role="alert"><AlertCircle size={17} /><span>清单保存失败：{pageTaskError}</span></div>
+          )}
+          {!database?.exists && !inventoryRunning && pageTaskError && content?.root === content?.path && (
+            <div className="index-actions">
+              <button className="secondary-button" disabled={working || analyzing || status?.state !== 'ready'}
+                onClick={() => void run(async () => {
+                  await api.updateNodeDatabase(node.id);
+                  refreshPageIndex();
+                }, '文件清单已保存')}>
+                <Database size={14} />{photos ? '扫描并保存图库清单' : '扫描并保存清单与 MD5'}
+              </button>
+            </div>
+          )}
+          {visibleDatabase?.exists && (
+            <div className="unified-index-bar"><div className="index-counts">
+              <span><strong>{visibleDatabase.summary.files}</strong> 清单文件</span>
+              {!photos && <span><strong>{visibleDatabase.summary.fingerprintedFiles}</strong> 有 MD5 的文件</span>}
+              <span><strong>{visibleDatabase.summary.embeddingVectors}</strong> CLIP 向量</span>
+              <span><strong>{visibleDatabase.summary.tags}</strong> 媒体标签</span>
+            </div></div>
+          )}
+          {!browsingChild && database?.exists && (
             <div className="unified-index-bar">
-              <div className="index-counts">
-                <span><strong>{database.summary.files}</strong> 清单文件</span>
-                <span><strong>{database.summary.fingerprintedFiles}</strong> 有 MD5 的文件</span>
-                <span><strong>{database.summary.embeddingVectors}</strong> CLIP 向量</span>
-                <span><strong>{database.summary.tags}</strong> 媒体标签</span>
-              </div>
-              <div className="index-copy">
-                <p id="file-inventory-hint">扫描生成文件清单，并记录可用的 MD5 指纹用于查重。</p>
-                <p id="media-analysis-hint">分析图片或视频会生成用于搜索画面的 CLIP 向量，以及描述画面的媒体标签。</p>
-              </div>
               <div className="index-actions">
                 <button
                   className="secondary-button"
-                  aria-describedby="file-inventory-hint"
-                  disabled={working || analyzing || status?.state !== 'ready'}
+                  disabled={working || analyzing || inventoryRunning || status?.state !== 'ready'}
                   onClick={() => void run(async () => {
-                    const updated = await api.updateNodeDatabase(node.id);
-                    setDatabase(updated);
-                    onIndexLoaded(updated);
-                  }, database.exists ? '文件清单已更新' : '文件清单已创建')}
+                    await api.updateNodeDatabase(node.id);
+                    refreshPageIndex();
+                  }, '文件清单已更新')}
                 >
-                  <Database size={14} />{database.exists ? '重新扫描（清单与 MD5）' : '扫描文件（清单与 MD5）'}
+                  <Database size={14} />{photos ? '重新扫描图库' : '重新扫描（清单与 MD5）'}
                 </button>
                 {(['image', 'video'] as const).map((mediaType) => (
                 <button key={mediaType}
                   className="secondary-button"
-                  aria-describedby="media-analysis-hint"
+                  title={photos ? undefined : '只分析节点根目录中的直属文件'}
                   disabled={working || analyzing || !analysisApiReady || !database.exists || status?.state !== 'ready'
                     || !pendingTypes.has(mediaType)}
                   onClick={() => startAnalysis(mediaType, false)}
@@ -1218,6 +2248,13 @@ function NodeInspector({
                 </button>
                 ))}
               </div>
+              {photos && (
+                <label className="photos-download-option">
+                  <input type="checkbox" checked={downloadPhotosOriginal} disabled={working || analyzing}
+                    onChange={(event) => setDownloadPhotosOriginal(event.target.checked)} />
+                  允许分析时从 iCloud 下载原件
+                </label>
+              )}
               {!analysisApiReady && legacyAnalysis?.state === 'running' && (
                 <div className="index-analysis" role="status">
                   <span>旧版媒体任务运行中 · {legacyAnalysis.succeeded + legacyAnalysis.failures.length} / {legacyAnalysis.total}</span>
@@ -1232,9 +2269,9 @@ function NodeInspector({
                 <div className="index-analysis" key={mediaType}>
                   <div className="index-analysis-status" role="status">
                     <strong>{active ? ({
-                      downloading: mediaType === 'image' ? '正在下载图片预览' : '正在下载视频',
+                      downloading: photos ? '正在读取系统图库媒体' : mediaType === 'image' ? '正在下载图片预览' : '正在下载视频',
                       analyzing: `正在分析${label}`,
-                      publishing: '正在保存媒体分析结果',
+                      publishing: '分析结果已保存，正在回传数据库',
                     }[analysis.phase || 'analyzing']) : `${label}分析${analysis.state === 'interrupted' ? '已中断' : '结束'}`}</strong>
                     <span>{analysis.succeeded} 成功 · {analysis.failures.length} 失败 / {analysis.total} 项</span>
                   </div>
@@ -1247,54 +2284,98 @@ function NodeInspector({
                       <ul>{analysis.failures.map((file) => <li key={file.id} title={file.path}>{file.path.split(/[\\/]/).pop()}：{file.message}</li>)}</ul>
                     </details>
                   )}
-                  {!active && analysis.failures.length > 0 && <button className="secondary-button" disabled={working || analyzing || status?.state !== 'ready'} onClick={() => startAnalysis(mediaType, true)}>重试失败{label}</button>}
+                  {!active && analysis.failures.length > 0 && pendingTypes.has(mediaType) && <button className="secondary-button" disabled={working || analyzing || status?.state !== 'ready'} onClick={() => startAnalysis(mediaType, true)}>重试失败{label}</button>}
                 </div>
                 );
               })}
               {database.cloudSync && !analyzing && (
                 <div className="index-analysis index-cloud">
-                  <span>{database.cloudSync === 'error' ? '节点数据已保存在本机，网盘回传失败。' : '节点数据已保存在本机，等待回传网盘。'} 回传包含文件清单、MD5 指纹和已有的媒体分析结果。</span>
-                  <button className="secondary-button" disabled={working || status?.state !== 'ready'} onClick={() => void run(async () => {
-                    setDatabase(await api.publishNodeIndex(node.id));
-                  })}>回传节点数据</button>
+                  {publishing
+                    ? <span role="status">正在回传并校验节点数据库，请稍候。</span>
+                    : <span>{database.cloudSyncReadiness === 'inventory' ? '文件清单未确认，暂不回传网盘。'
+                      : database.cloudSyncReadiness === 'md5' ? 'MD5 尚未齐全，暂不回传网盘。'
+                      : database.cloudSyncReadiness === 'media' ? 'CLIP 与标签尚未全部完成，暂不回传网盘。'
+                      : database.cloudSync === 'error' ? '节点数据已保存在本机，网盘回传失败。'
+                      : '节点数据已齐全，等待回传网盘。'}</span>}
+                  {!publishing && database.cloudSyncError && (
+                    <span role="status">
+                      {database.cloudSyncError.step}：{database.cloudSyncError.message}
+                      {database.cloudSyncError.errno != null ? `（百度错误码 ${database.cloudSyncError.errno}）`
+                        : database.cloudSyncError.httpStatus ? `（HTTP ${database.cloudSyncError.httpStatus}）`
+                          : database.cloudSyncError.code ? `（${database.cloudSyncError.code}）` : ''}
+                    </span>
+                  )}
+                  {database.cloudSyncReadiness === 'ready' && <button className="secondary-button" disabled={publishing || working || status?.state !== 'ready'} onClick={() => void run(async () => {
+                    setPublishing(true);
+                    try {
+                      await api.publishNodeIndex(node.id);
+                      refreshPageIndex();
+                    } finally {
+                      setPublishing(false);
+                    }
+                  })}>{publishing ? '正在回传…' : database.cloudSync === 'error' ? '重试回传' : '回传节点数据'}</button>}
                 </div>
               )}
             </div>
           )}
-          {panelError ? (
-            <div className="panel-message is-error"><AlertCircle size={17} /><span>{panelError}</span></div>
-          ) : panelLoading && !content ? (
-            <div className="panel-message"><LoaderCircle className="spin" size={17} /><span>正在读取目录</span></div>
+          {content?.cached && (
+            <div className="panel-message is-cached"><AlertCircle size={17} /><span>正在查看本机保存的文件清单。{status?.error ? ` ${status.error}。` : ' 暂时无法读取实时目录。'}</span></div>
+          )}
+          {panelError && (
+            <div className="panel-message is-error" role="alert"><AlertCircle size={17} /><span>{panelError}</span></div>
+          )}
+          {content && (pageStarts.length > 1 || content.nextStart !== null) && (
+            <nav className="ui-pagination node-file-pagination" aria-label="文件清单分页">
+              <button type="button" className="ghost-button" disabled={panelLoading || pageStarts.length === 1}
+                onClick={() => void loadFilePanel(content.path, pageStarts.slice(0, -1), false, content.cached)}>上一页</button>
+              <span role="status">{panelLoading ? '正在读取…' : `第 ${pageStarts.length} 页`}</span>
+              <button type="button" className="ghost-button" disabled={panelLoading || content.nextStart === null}
+                onClick={() => content.nextStart !== null && void loadFilePanel(content.path, [...pageStarts, content.nextStart], false, content.cached)}>下一页</button>
+            </nav>
+          )}
+          {panelLoading && !content ? (
+            <div className="panel-message"><LoaderCircle className="spin" size={17} /><span>{photos ? '正在读取系统图库' : '正在读取目录'}</span></div>
           ) : content?.entries.length ? (
-            <div className="unified-file-list">
-              <div className="unified-file-head">
+            <div className="unified-file-list" ref={listRef} aria-busy={panelLoading}>
+              <div className={`unified-file-head${photos ? ' is-photos' : ''}`}>
                 <span />
                 <span>名称</span>
-                <span>MD5 指纹</span>
+                {!photos && <span>MD5 指纹</span>}
                 <span>CLIP 向量数</span>
                 <span>媒体标签</span>
                 <span />
               </div>
               {content.entries.map((entry) => {
-                const record = databaseByPath.get(entry.path);
+                const record = databaseByPath.get(browsingChild && node.type === 'folder' ? entry.name : entry.path);
                 return (
                   <button
                     key={entry.path}
-                    className="unified-file-row"
-                    disabled={entry.kind !== 'directory'}
-                    onClick={() => entry.kind === 'directory' && void loadFilePanel(entry.path)}
-                    title={entry.path}
+                    className={`unified-file-row${photos ? ' is-photos' : ''}`}
+                    disabled={panelLoading || (entry.kind !== 'directory' && !(photos && entry.mediaType && record))}
+                    onClick={() => {
+                      if (entry.kind === 'directory') void loadFilePanel(entry.path);
+                      else if (photos && entry.mediaType && record) setSelectedPhoto({
+                        id: record.id, nodeId: node.id, nodePath: node.name, sourceType: 'photos',
+                        path: entry.path, name: entry.name, size: entry.size, modifiedAt: entry.modifiedAt,
+                        mediaType: entry.mediaType, clipVectors: record.index.clipVectors,
+                        clipModels: record.index.clipModels, tags: record.index.tags.map(({ name }) => name),
+                      });
+                    }}
+                    title={photos ? entry.name : entry.path}
                   >
                     <FileRowThumbnail
                       key={`${node.id}:${entry.modifiedAt}:${entry.size}:${entry.thumbnailUrl}`}
-                      entry={entry}
-                      node={node}
+                      kind={entry.kind}
+                      mediaType={entry.mediaType}
+                      src={entry.mediaType && (entry.thumbnailUrl || node.type !== 'baidu')
+                        ? nodeThumbnailUrl(node.id, entry.path, entry.thumbnailUrl)
+                        : null}
                     />
                     <span className="unified-file-name">
                       <strong>{entry.name}</strong>
-                      <small>{entry.kind === 'directory' ? '文件夹' : `${formatBytes(entry.size)} · ${formatTime(entry.modifiedAt)}`}</small>
+                      <small>{entry.kind === 'directory' ? '文件夹' : photos ? formatTime(entry.modifiedAt) : `${formatBytes(entry.size)} · ${formatTime(entry.modifiedAt)}`}</small>
                     </span>
-                    <code title={record?.md5 || ''}>{record?.md5 ? record.md5.slice(0, 8) : '—'}</code>
+                    {!photos && <code title={record?.md5 || entry.md5 || ''}>{(record?.md5 || entry.md5)?.slice(0, 8) || '—'}</code>}
                     <span className={record?.index.clipVectors ? 'has-index' : ''}>
                       {record?.index.clipVectors || '—'}
                     </span>
@@ -1308,22 +2389,24 @@ function NodeInspector({
                 );
               })}
             </div>
-          ) : (
-            <div className="panel-message"><Folder size={18} /><span>此目录为空</span></div>
-          )}
+          ) : content && !panelLoading ? (
+            <div className="panel-message"><ProviderIcon type={node.type} /><span>{photos ? '系统图库没有照片或视频' : '此目录为空'}</span></div>
+          ) : null}
         </section>
+      {selectedPhoto && <FileDetails file={selectedPhoto} nodeName={node.name} onClose={() => setSelectedPhoto(null)} />}
     </div>
   );
 }
 
-function FileRowThumbnail({ entry, node }: { entry: NodeContentEntry; node: GraphNode }) {
+function FileRowThumbnail({ kind, mediaType, src }: {
+  kind: string;
+  mediaType: NodeContentEntry['mediaType'];
+  src: string | null;
+}) {
   const [status, setStatus] = useState<'pending' | 'loaded' | 'failed'>('pending');
-  const src = entry.mediaType && (entry.thumbnailUrl || node.type === 'folder')
-    ? nodeThumbnailUrl(node.id, entry.path, entry.thumbnailUrl)
-    : null;
-  const Icon = entry.kind === 'directory' ? Folder
-    : entry.mediaType === 'video' ? Film
-    : entry.mediaType === 'image' ? FileImage
+  const Icon = kind === 'directory' ? Folder
+    : mediaType === 'video' ? Film
+    : mediaType === 'image' ? FileImage
     : File;
   return (
     <span className="node-file-icon file-row-thumbnail" aria-hidden="true">
@@ -1340,88 +2423,128 @@ function FileRowThumbnail({ entry, node }: { entry: NodeContentEntry; node: Grap
           onError={() => setStatus('failed')}
         />
       )}
-      {entry.mediaType === 'video' && status === 'loaded' && (
+      {mediaType === 'video' && status === 'loaded' && (
         <span className="file-row-play"><Play size={9} fill="currentColor" /></span>
       )}
     </span>
   );
 }
 
-function SyncWorkspace({
+const taskTitles: Record<BackgroundTask['type'], string> = {
+  cloud_inventory: '获取网盘文件信息',
+  inventory: '扫描本地文件',
+  duplicates: '扫描重复文件',
+  media_analysis: '计算 CLIP 与智能分类',
+  publish: '回传节点数据库',
+  restore: '检查网盘数据库副本',
+  media_import: '导入媒体分析结果',
+  transfer: '节点间传输',
+};
+
+function BackgroundTaskWorkspace({
   tasks,
+  visible,
+  stale,
+  filter,
+  onFilterChange,
   graph,
-  onOpenGraph,
-  onRefresh,
+  directories,
+  onLocateNode,
+  onTransferUpdated,
   run,
 }: {
-  tasks: SyncTask[];
+  tasks: BackgroundTask[] | null;
+  visible: BackgroundTask[];
+  stale: boolean;
+  filter: TaskFilter;
+  onFilterChange: (filter: TaskFilter) => void;
   graph: GraphSnapshot;
-  onOpenGraph: () => void;
-  onRefresh: () => Promise<void>;
+  directories: Record<string, DirectoryTopology>;
+  onLocateNode: (node: GraphNode, entry?: DirectoryEntry) => void;
+  onTransferUpdated: (task: SyncTask) => Promise<void>;
   run: (operation: () => Promise<void>, success?: string) => Promise<void>;
 }) {
-  const [filter, setFilter] = useState('all');
-  const visible = filter === 'all' ? tasks : tasks.filter((task) => task.state === filter);
-  const nodeName = (id: string) => graph.nodes.find((node) => node.id === id)?.name || id;
+  const locations = useMemo(() => {
+    const nodes = new Map<string, { node: GraphNode; entry?: DirectoryEntry }>();
+    for (const node of graph.nodes) {
+      nodes.set(node.id, { node });
+      for (const entry of directories[node.id]?.entries ?? []) nodes.set(entry.id, { node, entry });
+    }
+    return nodes;
+  }, [graph.nodes, directories]);
+  const renderNode = (id: string | null, fallback?: string | null) => {
+    const target = id ? locations.get(id) : undefined;
+    const name = target?.entry ? target.entry.label ?? target.entry.name
+      : target?.node.name ?? fallback ?? id ?? '全部节点';
+    return target ? (
+      <button type="button" className="task-node-link" title={`在节点图中定位：${name}`}
+        onClick={() => onLocateNode(target.node, target.entry)}>{name}</button>
+    ) : <span title={name}>{name}</span>;
+  };
   return (
-    <div className="table-workspace">
-      <div className="section-toolbar">
-        <div className="segmented">
-          {[
-            ['all', '全部'],
-            ['draft', '草稿'],
-            ['pending', '待执行'],
-            ['running', '执行中'],
-            ['completed', '已完成'],
-            ['failed', '失败'],
-            ['cancelled', '已取消'],
-          ].map(([id, label]) => (
-            <button key={id} className={filter === id ? 'is-active' : ''} onClick={() => setFilter(id)}>{label}</button>
+    <div className="ui-workspace background-tasks">
+      <div className="ui-toolbar">
+        <div className="ui-options" role="group" aria-label="按状态筛选任务">
+          {TASK_FILTERS.map(([id, label]) => (
+            <button key={id} type="button" aria-pressed={filter === id} onClick={() => onFilterChange(id)}>{label}</button>
           ))}
         </div>
-        <div className="toolbar-summary">{visible.length} 个任务</div>
+        {tasks && <span className="ui-meta" role="status">{visible.length} 个任务{stale && ' · 更新失败'}</span>}
       </div>
       {visible.length ? (
-        <div className="data-table-wrap">
-          <table className="data-table">
-            <thead><tr><th>任务</th><th>数据流向</th><th>路径</th><th>状态</th><th>更新时间</th><th /></tr></thead>
+        <div className="ui-table-surface">
+          <table className="ui-table task-table">
+            <thead><tr><th>任务</th><th>对象</th><th>进度</th><th>状态</th><th>更新时间</th><th aria-label="操作" /></tr></thead>
             <tbody>
-              {visible.map((task) => (
+              {visible.map((task) => {
+                const progress = task.progress;
+                const active = task.state === 'running' || task.state === 'pending';
+                return (
                 <tr key={task.id}>
-                  <td><code>{task.id.slice(0, 8)}</code></td>
+                  <td>
+                    <strong>{taskTitles[task.type]}</strong>
+                    {task.mediaType && <div className="task-subline">{task.mediaType === 'image' ? '图片' : '视频'}</div>}
+                    {task.type === 'transfer' && active && <div className="task-subline">手动状态</div>}
+                  </td>
                   <td>
                     <div className="flow-label">
-                      <span>{nodeName(task.sourceNodeId)}</span><ArrowRight size={14} /><span>{nodeName(task.targetNodeId)}</span>
+                      {renderNode(task.nodeId, task.nodeName)}
+                      {task.targetNodeId && <><ArrowRight size={14} aria-label="到" />{renderNode(task.targetNodeId)}</>}
                     </div>
+                    {task.current && <div className="task-subline task-path" title={task.current}>{task.current}</div>}
                   </td>
-                  <td><span className="path-cell">{task.sourcePath || (task.state === 'draft' ? '未指定' : '全部文件')}</span></td>
-                  <td><span className={`status-chip state-${task.state}`}><i />{stateLabel(task.state)}</span></td>
-                  <td>{formatTime(task.updatedAt)}</td>
-                  <td className="row-actions">
-                    {task.state === 'pending' && (
-                      <button className="icon-button" title="标记执行中" onClick={() => void run(async () => {
-                        await api.updateSyncTask(task.id, { state: 'running' });
-                        await onRefresh();
-                      }, '任务状态已更新')}><Play size={15} /></button>
+                  <td>
+                    {progress && <div className="task-count">
+                      {progress.done.toLocaleString('zh-CN')}{progress.total != null && ` / ${progress.total.toLocaleString('zh-CN')}`} {progress.unit}
+                    </div>}
+                    {task.phase && <div className="task-subline">{task.phase}</div>}
+                    {active && progress?.total != null && progress.total > 0 && (
+                      <progress aria-label={taskTitles[task.type] + '进度'} value={progress.done} max={progress.total} />
                     )}
-                    {task.state === 'running' && (
-                      <button className="icon-button" title="标记完成" onClick={() => void run(async () => {
-                        await api.updateSyncTask(task.id, { state: 'completed' });
-                        await onRefresh();
-                      }, '任务已完成')}><Check size={15} /></button>
+                    {task.error && <div className="task-subline task-error">{task.error}</div>}
+                    {!progress && !task.phase && !task.error && <span className="task-subline">—</span>}
+                  </td>
+                  <td><span className={`status-chip state-${task.state}`}><i />{stateLabel(task.state)}</span></td>
+                  <td><time dateTime={task.updatedAt}>{formatTime(task.updatedAt)}</time></td>
+                  <td className="row-actions">
+                    {task.type === 'transfer' && active && (
+                      <button className="icon-button" title={task.state === 'pending' ? '标记执行中' : '标记完成'}
+                        aria-label={task.state === 'pending' ? '标记执行中' : '标记完成'} onClick={() => void run(async () => {
+                          await onTransferUpdated(await api.updateSyncTask(task.id, { state: task.state === 'pending' ? 'running' : 'completed' }));
+                        }, '任务状态已更新')}>{task.state === 'pending' ? <Play size={15} /> : <Check size={15} />}</button>
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
       ) : (
-        <EmptyState
-          icon={GitBranch}
-          title={tasks.length ? '当前筛选没有任务' : '还没有同步任务'}
-          detail={tasks.length ? '切换筛选查看其他任务' : '在节点图中连接两个节点即可新建同步任务'}
-          action={!tasks.length ? <button className="primary-button" onClick={onOpenGraph}><Network size={16} />前往节点图</button> : undefined}
+        <WorkspaceState
+          icon={Activity}
+          kind={tasks ? 'empty' : stale ? 'error' : 'loading'}
+          title={!tasks ? (stale ? '无法读取后台任务' : '正在读取后台任务…') : tasks.length ? '当前筛选没有任务' : '还没有后台任务'}
         />
       )}
     </div>
@@ -1429,63 +2552,381 @@ function SyncWorkspace({
 }
 
 function DuplicateWorkspace({
-  groups,
+  result: latestResult,
+  checking,
+  nodeId,
+  mediaType,
+  onMediaTypeChange,
+  onCached,
+  onNodeChange,
   onRefresh,
+  onPage,
+  onCleaned,
   working,
 }: {
-  groups: DuplicateGroup[];
+  result: DuplicateCheckResult | null;
+  checking: boolean;
+  nodeId: string;
+  mediaType: CatalogMediaType | null;
+  onMediaTypeChange: (type: CatalogMediaType | null) => void;
+  onCached: (page: DuplicateCheckResult | null) => void;
+  onNodeChange: (id: string) => void;
   onRefresh: () => void;
+  onPage: (snapshot: string, offset: number) => void;
+  onCleaned: (page: DuplicateCheckResult | null, deletedCount: number) => void;
   working: boolean;
 }) {
-  const totalFiles = groups.reduce((sum, group) => sum + group.files.length, 0);
-  const reclaimable = groups.reduce((sum, group) => sum + Math.max(0, group.files.length - 1) * group.size, 0);
+  const result = (latestResult?.nodeId ?? '') === nodeId && (latestResult?.mediaType ?? null) === mediaType ? latestResult : null;
+  const list = useRef<HTMLDivElement>(null);
+  const [nodes, setNodes] = useState<DuplicateNode[] | null>(null);
+  const [nodesError, setNodesError] = useState(false);
+  const [nodesRetry, setNodesRetry] = useState(0);
+  const [cacheState, setCacheState] = useState<'loading' | 'read' | 'error'>('loading');
+  const [cacheRetry, setCacheRetry] = useState(0);
+  const [cleanup, setCleanup] = useState<{ group: DuplicateGroup; snapshot: DuplicateCheckResult } | null>(null);
+  const [single, setSingle] = useState<{ file: DuplicateGroup['files'][number]; groupId: string; snapshot: DuplicateCheckResult } | null>(null);
+  const openCleanup = useCallback((group: DuplicateGroup) => {
+    if (result) setCleanup({ group, snapshot: result });
+  }, [result]);
+  const openSingle = useCallback((file: DuplicateGroup['files'][number], groupId: string) => {
+    if (result) setSingle({ file, groupId, snapshot: result });
+  }, [result]);
+  useEffect(() => {
+    if (list.current) list.current.closest('.workspace')?.scrollTo({ top: 0 });
+  }, [result?.offset]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setNodesError(false);
+    void api.duplicateNodes(controller.signal).then(({ nodes: choices }) => {
+      if (!controller.signal.aborted) setNodes(choices);
+    }).catch(() => {
+      if (!controller.signal.aborted) setNodesError(true);
+    });
+    return () => controller.abort();
+  }, [nodesRetry]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setCacheState('loading');
+    void api.cachedDuplicates(nodeId, mediaType, controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      onCached(page);
+      setCacheState('read');
+    }).catch(() => {
+      if (!controller.signal.aborted) setCacheState('error');
+    });
+    return () => controller.abort();
+  }, [nodeId, mediaType, onCached, cacheRetry]);
+  const readingCache = cacheState === 'loading';
+  const nodeMissing = !!nodeId && nodes !== null && !nodes.some(({ id }) => id === nodeId);
   return (
-    <div className="duplicates-workspace">
-      <div className="metrics-strip">
-        <div><span>重复组</span><strong>{groups.length}</strong></div>
-        <div><span>重复文件</span><strong>{totalFiles}</strong></div>
-        <div><span>可审查空间</span><strong>{formatBytes(reclaimable)}</strong></div>
-        <button className="secondary-button" onClick={onRefresh} disabled={working}>
-          <RefreshCw size={16} className={working ? 'spin' : ''} />重新检查
-        </button>
+    <div className="duplicate-results">
+      <div className="ui-toolbar">
+        <div className="cleanup-summary">
+          <strong>重复文件</strong>
+          <span>按文件内容指纹（SHA-256 或 MD5）查找相同文件</span>
+          {result?.checkedAt && <span>上次检查：{formatTime(result.checkedAt)}</span>}
+        </div>
+        <div className="cleanup-filters">
+          <label className="catalog-node-filter">存储节点
+            <select value={nodeId} disabled={working || (!nodes?.length && !nodeId)}
+              onChange={(event) => onNodeChange(event.target.value)}>
+              <option value="">全部节点</option>
+              {nodes?.map((node) => <option key={node.id} value={node.id}>{node.nodePath || node.name}</option>)}
+              {nodeId && (!nodes || nodeMissing) && <option value={nodeId}>{nodes ? '节点已不可用' : '正在读取当前节点…'}</option>}
+            </select>
+          </label>
+          <label className="catalog-node-filter">文件类型
+            <select value={mediaType ?? ''} disabled={working}
+              onChange={(event) => onMediaTypeChange((event.target.value || null) as CatalogMediaType | null)}>
+              <option value="">全部文件</option>
+              <option value="video">视频</option>
+              <option value="image">图片</option>
+              <option value="other">其他文件</option>
+            </select>
+          </label>
+          <button type="button" className="primary-button" onClick={onRefresh}
+            disabled={working || readingCache || nodeMissing || (!!nodeId && !nodes)}>
+            <RefreshCw size={16} className={checking ? 'spin' : ''} />{checking ? '正在检查…' : result ? '重新检查' : '开始检查'}
+          </button>
+        </div>
+        {nodesError && <button type="button" className="ghost-button" onClick={() => setNodesRetry((value) => value + 1)}>重试读取节点</button>}
       </div>
-      {groups.length ? (
-        <div className="duplicate-list">
-          {groups.map((group, index) => (
-            <section className="duplicate-group" key={group.id}>
-              <header>
-                <div><span>重复组 {String(index + 1).padStart(2, '0')}</span><strong>{group.files.length} 个相同文件 · {formatBytes(group.size)}</strong></div>
-                <code>{group.algorithm} · {group.digest.slice(0, 12)}</code>
-              </header>
-              <div className="duplicate-files">
-                {group.files.map((file, fileIndex) => (
-                  <div className="duplicate-file" key={file.id}>
-                    <span className="file-icon">{file.mediaType === 'video' ? <Film size={17} /> : file.mediaType === 'image' ? <FileImage size={17} /> : <HardDrive size={17} />}</span>
-                    <div><strong>{file.name}</strong><span>{file.nodeId} / {file.path}</span></div>
-                    <time>{formatTime(file.modifiedAt)}</time>
-                    <span className={fileIndex === 0 ? 'keep-label' : 'review-label'}>{fileIndex === 0 ? '保留基准' : '待审查'}</span>
-                  </div>
-                ))}
-              </div>
-            </section>
+      {!checking && result && <div className="ui-surface metrics-strip">
+        <div><span>本次检查</span><strong>{result.checkedCount.toLocaleString('zh-CN')} 个文件</strong></div>
+        <div><span>重复组</span><strong>{result.totalGroups.toLocaleString('zh-CN')}</strong></div>
+        <div><span>重复文件</span><strong>{result.totalFiles.toLocaleString('zh-CN')}</strong></div>
+        <div><span>可审查空间</span><strong>{formatBytes(result.reclaimable)}</strong></div>
+      </div>}
+      {checking ? <DuplicateCheckProgress nodeId={nodeId} /> : result?.groups.length ? (
+        <div className="duplicate-list" ref={list}>
+          <DuplicatePagination label="顶部重复组分页" offset={result.offset} total={result.totalGroups} pageSize={result.pageSize}
+            pending={working || readingCache} onPage={(offset) => onPage(result.snapshotId, offset)} />
+          {result.groups.map((group, index) => (
+            <DuplicateGroupSection key={`${result.snapshotId}:${group.id}`} group={group}
+              index={result.offset + index} snapshot={result.snapshotId} pageSize={result.groupPageSize}
+              working={working || readingCache} onCleanup={openCleanup} onDelete={openSingle} />
           ))}
+          <DuplicatePagination label="重复组分页" offset={result.offset} total={result.totalGroups} pageSize={result.pageSize}
+            pending={working || readingCache} onPage={(offset) => onPage(result.snapshotId, offset)} />
         </div>
       ) : (
-        <EmptyState icon={Copy} title="没有发现重复文件" detail="按文件内容指纹（SHA-256 或 MD5）查找相同文件" action={<button className="secondary-button" onClick={onRefresh}><RefreshCw size={16} />立即检查</button>} />
+        result ? <WorkspaceState icon={Copy} title={mediaType ? '没有符合当前类型的重复组' : '没有发现重复文件'} />
+          : readingCache ? <WorkspaceState kind="loading" title="读取上次检查结果" />
+            : cacheState === 'error' ? <WorkspaceState kind="error" title="无法读取上次检查结果"
+              action={<button type="button" className="ghost-button" onClick={() => setCacheRetry((value) => value + 1)}>重试读取</button>} />
+              : <WorkspaceState icon={Copy} title="尚未检查" />
+      )}
+      {cleanup && (
+        <DuplicateCleanupDialog
+          group={cleanup.group} snapshot={cleanup.snapshot}
+          onClose={() => setCleanup(null)}
+          onComplete={(outcome) => onCleaned(outcome.page, outcome.deletedCount)}
+        />
+      )}
+      {single && (
+        <CleanupDeleteDialog file={single.file} location={single.file.nodeName}
+          context={{ snapshotId: single.snapshot.snapshotId, groupId: single.groupId }}
+          onClose={() => setSingle(null)} onDeleted={async () => {
+            let page = await api.cachedDuplicates(single.snapshot.nodeId ?? '', single.snapshot.mediaType).catch((error) => {
+              onCleaned(null, 1);
+              setCacheState('error');
+              throw error;
+            });
+            if (page && single.snapshot.offset > 0) {
+              const offset = Math.min(single.snapshot.offset, Math.max(0, Math.ceil(page.totalGroups / page.pageSize) - 1) * page.pageSize);
+              if (offset > 0) page = await api.duplicatePage(page.snapshotId, offset, page.mediaType).catch(() => page);
+            }
+            onCleaned(page, 1);
+          }} />
       )}
     </div>
+  );
+}
+
+function DuplicateCheckProgress({ nodeId }: { nodeId: string }) {
+  const [task, setTask] = useState<Pick<BackgroundTask, 'nodeId' | 'phase' | 'progress'> | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const { task: current } = await api.duplicateProgress(controller.signal);
+        if (!controller.signal.aborted && current?.nodeId === (nodeId || null)) setTask(current);
+      } catch { /* The pending check still owns its result; retry the progress read. */ }
+      finally {
+        if (!controller.signal.aborted) timer = setTimeout(read, 500);
+      }
+    };
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [nodeId]);
+  const { done, total } = task?.progress ?? { done: 0, total: null };
+  const detail = total == null ? undefined : `${done.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 个文件`;
+  return (
+    <WorkspaceState kind="loading" title={task?.phase || '统计可检查文件'} detail={detail}
+      action={total != null && total > 0
+        ? <progress className="duplicate-check-progress" aria-label="重复文件检查进度" value={done} max={total} />
+        : undefined} />
+  );
+}
+
+function DuplicatePagination({ label, offset, total, pageSize, pending, onPage }: {
+  label: string; offset: number; total: number; pageSize: number; pending: boolean; onPage: (offset: number) => void;
+}) {
+  return <WorkspacePagination label={label} page={Math.floor(offset / pageSize)} count={Math.ceil(total / pageSize)}
+    pending={pending} onChange={(page) => onPage(page * pageSize)} />;
+}
+
+const DuplicateGroupSection = memo(function DuplicateGroupSection({ group, index, snapshot, pageSize, working, onCleanup, onDelete }: {
+  group: DuplicateGroup; index: number; snapshot: string; pageSize: number;
+  working: boolean; onCleanup: (group: DuplicateGroup) => void;
+  onDelete: (file: DuplicateGroup['files'][number], groupId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [page, setPage] = useState(group);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const toggle = () => setExpanded((current) => !current);
+  const turnPage = async (offset: number) => {
+    setPending(true);
+    setError('');
+    try {
+      setPage(offset === 0 ? group : await api.duplicateGroupPage(snapshot, group.id, offset));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法读取副本');
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <section className={`duplicate-group${expanded ? ' is-expanded' : ''}`}>
+      <header>
+        <div><span>重复组 {String(index + 1).padStart(2, '0')}</span><strong>{group.totalFiles} 个相同文件 · {formatBytes(group.size)}</strong></div>
+        <div className="duplicate-group-actions">
+          <code>{group.algorithm} · {group.digest.slice(0, 12)}</code>
+          <button className="duplicate-layout-toggle" type="button" aria-expanded={expanded} onClick={toggle}>
+            {expanded ? '收起对比' : '并排对比'}
+          </button>
+          {group.cleanupUnavailable === null && (
+            <button className="danger-button duplicate-cleanup-button" type="button" disabled={working}
+              onClick={() => onCleanup(group)}><Trash2 size={13} />仅保留基准文件</button>
+          )}
+        </div>
+      </header>
+      {group.cleanupUnavailable && <p className="duplicate-cleanup-note">{group.cleanupUnavailable}</p>}
+      <div className="duplicate-files">
+        {page.files.map((file, fileIndex) => {
+          const location = file.nodeName ? `${file.nodeName} / ${file.path}` : file.path;
+          return (
+            <div className="duplicate-file-row" key={file.id}>
+            <button
+              className="duplicate-file"
+              type="button"
+              aria-expanded={expanded}
+              onClick={toggle}
+            >
+              <FileRowThumbnail
+                key={file.indexedAt}
+                kind="file"
+                mediaType={file.mediaType}
+                src={file.mediaType ? catalogThumbnailUrl(file.id) : null}
+              />
+              <span className="duplicate-file-details">
+                <strong title={file.name}>{file.name}</strong>
+                <span title={location}>{location}</span>
+              </span>
+              <time dateTime={file.modifiedAt ?? undefined}>{formatTime(file.modifiedAt)}</time>
+              <span className={page.offset + fileIndex === 0 ? 'keep-label' : 'review-label'}>{page.offset + fileIndex === 0 ? '保留基准' : '待审查'}</span>
+            </button>
+              <CleanupDeleteButton file={file} disabled={working || pending} onClick={() => onDelete(file, group.id)} />
+            </div>
+          );
+        })}
+      </div>
+      {error && <div className="task-error" role="alert">{error}</div>}
+      <DuplicatePagination label={`重复组 ${index + 1} 副本分页`} offset={page.offset} total={group.totalFiles}
+        pageSize={pageSize} pending={pending} onPage={(offset) => void turnPage(offset)} />
+    </section>
+  );
+});
+
+function DuplicateCleanupDialog({ group, snapshot, onClose, onComplete }: {
+  group: DuplicateGroup;
+  snapshot: DuplicateCheckResult;
+  onClose: () => void;
+  onComplete: (outcome: Awaited<ReturnType<typeof api.keepDuplicateBase>>) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [page, setPage] = useState(group);
+  const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<{ tone: 'success' | 'warning' | 'error'; title: string; summary: string; detail?: string } | null>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const base = group.files[0];
+  const count = group.totalFiles - 1;
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  useEffect(() => { if (result) closeButton.current?.focus(); }, [result]);
+
+  const selectPage = async (offset: number) => {
+    setLoading(true);
+    setError('');
+    try {
+      setPage(offset ? await api.duplicateGroupPage(snapshot.snapshotId, group.id, offset) : group);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法读取副本');
+    } finally {
+      setLoading(false);
+    }
+  };
+  const confirm = async () => {
+    setDeleting(true);
+    setError('');
+    try {
+      const outcome = await api.keepDuplicateBase(snapshot.snapshotId, group.id, base.id, count, snapshot.offset, snapshot.mediaType);
+      const { stopped, deletedCount, remainingCount } = outcome;
+      if (!stopped) {
+        setResult({ tone: 'success', title: '清理成功', summary: `已删除 ${deletedCount} 个副本，基准文件已保留。` });
+      } else {
+        const location = stopped.nodeName ? `${stopped.nodeName} / ${stopped.path}` : stopped.path;
+        setResult({
+          tone: deletedCount ? 'warning' : 'error',
+          title: !remainingCount ? '副本已删除，清单未更新' : deletedCount ? '清理部分完成' : '清理未完成',
+          summary: `已删除 ${deletedCount} 个副本，${remainingCount} 个未删除。`,
+          detail: `${location}：${stopped.message}`,
+        });
+      }
+      onComplete(outcome);
+    } catch (cause) {
+      const rejected = cause instanceof ApiRequestError && [400, 409, 415].includes(cause.status);
+      setResult({
+        tone: 'error',
+        title: rejected ? '未执行清理' : '无法确认清理结果',
+        summary: rejected ? `未删除副本，本次计划清理 ${count} 个。` : '请重新检查重复文件，确认剩余副本后再操作。',
+        detail: cause instanceof Error ? cause.message : undefined,
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+  const location = (file: DuplicateGroup['files'][number]) => file.nodeName ? `${file.nodeName} / ${file.path}` : file.path;
+  return (
+    <dialog className="dialog duplicate-cleanup-dialog" ref={dialog} aria-labelledby="duplicate-cleanup-title"
+      onCancel={(event) => { event.preventDefault(); if (!deleting) onClose(); }}>
+      <header className="dialog-head"><h2 id="duplicate-cleanup-title">仅保留基准文件</h2></header>
+      <div className="dialog-form">
+        <div className="duplicate-cleanup-base"><strong>{result ? '基准文件' : '保留'}</strong><span>{location(base)}</span></div>
+        {result ? (
+          <>
+            <div className="duplicate-cleanup-result" data-tone={result.tone} role={result.tone === 'success' ? 'status' : 'alert'}>
+              <strong>{result.title}</strong>
+              <p>{result.summary}</p>
+              {result.detail && <p>{result.detail}</p>}
+            </div>
+            <footer className="dialog-actions">
+              <button className="primary-button" ref={closeButton} type="button" onClick={onClose}>关闭</button>
+            </footer>
+          </>
+        ) : (
+          <>
+            <p>将永久删除以下 {count} 个副本（含所有分页），无法在这里恢复。</p>
+            <ul className="duplicate-cleanup-files">
+              {page.files.slice(page.offset === 0 ? 1 : 0).map((file) => <li key={file.id}>{location(file)}</li>)}
+            </ul>
+            <DuplicatePagination label="待删除副本分页" offset={page.offset} total={group.totalFiles}
+              pageSize={snapshot.groupPageSize} pending={loading || deleting} onPage={(offset) => void selectPage(offset)} />
+            {deleting && <p role="status">正在校验并删除副本…</p>}
+            {error && <p className="task-error" role="alert">{error}</p>}
+            <footer className="dialog-actions">
+              <button className="ghost-button" type="button" autoFocus disabled={deleting} onClick={onClose}>取消</button>
+              <button className="danger-button" type="button" disabled={loading || deleting || !!error}
+                onClick={() => void confirm()}><Trash2 size={15} />{deleting ? '正在清理…' : `删除 ${count} 个副本`}</button>
+            </footer>
+          </>
+        )}
+      </div>
+    </dialog>
   );
 }
 
 function NewNodeDialog({
   open,
   working,
+  volume,
   onClose,
+  onOpenAuthorization,
   onCreated,
 }: {
   open: boolean;
   working: boolean;
+  volume: MountedVolume | null;
   onClose: () => void;
+  onOpenAuthorization: () => void;
   onCreated: (
     node: Pick<GraphNode, 'type'>,
     config: Record<string, string>,
@@ -1495,99 +2936,61 @@ function NewNodeDialog({
   const [root, setRoot] = useState('');
   const [folderName, setFolderName] = useState('');
   const [connections, setConnections] = useState<BaiduConnection[]>([]);
-  const [baiduAuthConfig, setBaiduAuthConfig] = useState<{
-    configured: boolean;
-    callbackOrigin: string | null;
-    error: string | null;
-  } | null>(null);
   const [connectionId, setConnectionId] = useState('');
-  const [showCustomKeys, setShowCustomKeys] = useState(false);
-  const [appKey, setAppKey] = useState('');
-  const [secretKey, setSecretKey] = useState('');
-  const [authorizationLink, setAuthorizationLink] = useState('');
   const [rootPath, setRootPath] = useState('');
-  const [authorizing, setAuthorizing] = useState(false);
-  const [authStarted, setAuthStarted] = useState(false);
+  const [loadingConnections, setLoadingConnections] = useState(false);
   const [authError, setAuthError] = useState('');
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [folderError, setFolderError] = useState('');
+  const [photosStatus, setPhotosStatus] = useState<NodeStatus | null>(null);
+  const [checkingPhotos, setCheckingPhotos] = useState(false);
+  const [photosError, setPhotosError] = useState('');
+  const photosRequest = useRef(0);
 
   useEffect(() => {
-    setShowCustomKeys(false);
-    setAppKey(''); setSecretKey('');
-    setAuthorizationLink('');
     if (!open) return;
-    setFolderName(''); setRoot('');
+    setType('folder');
+    setFolderName(volume?.name || ''); setRoot(volume?.path || '');
     setConnectionId(''); setConnections([]);
-    setBaiduAuthConfig(null);
     setRootPath('');
-    setAuthStarted(false); setAuthError('');
+    setAuthError('');
     setSelectingFolder(false); setFolderError('');
-  }, [open]);
+    setPhotosStatus(null); setPhotosError('');
+  }, [open, volume]);
 
   useEffect(() => {
     if (!open || type !== 'baidu') return undefined;
     let active = true;
-    void Promise.all([api.baiduConnections(), api.baiduAuthorizationStatus()])
-      .then(([{ connections: items }, config]) => {
-        if (active) {
-          setConnections(items);
-          setBaiduAuthConfig(config);
-        }
+    setLoadingConnections(true);
+    setAuthError('');
+    void api.baiduConnections()
+      .then(({ connections: items }) => {
+        if (!active) return;
+        setConnections(items.filter((item) =>
+          item.state === 'authorized' && !item.requiresNewAuthorization && item.authorizedPaths.length > 0,
+        ));
       })
       .catch((error) => {
         if (active) setAuthError(error instanceof Error ? error.message : '无法读取授权连接');
-      });
+      })
+      .finally(() => { if (active) setLoadingConnections(false); });
     return () => { active = false; };
   }, [open, type]);
 
   useEffect(() => {
-    if (!open || !authStarted || !connectionId) return undefined;
-    const timer = window.setInterval(() => {
-      void api.baiduConnection(connectionId).then((connection) => {
-        setConnections((current) => [
-          connection,
-          ...current.filter((item) => item.id !== connection.id),
-        ]);
-        if (connection.state === 'authorized') {
-          setAuthStarted(false);
-          setAuthError('');
-          setAuthorizationLink('');
-        } else if (connection.state === 'error') {
-          setAuthStarted(false);
-          setAuthError(connection.authError || '百度授权未完成');
-          setAuthorizationLink('');
-        }
-      }).catch((error) => {
-        setAuthStarted(false);
-        setAuthError(error instanceof Error ? error.message : '授权状态读取失败');
-      });
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [authStarted, connectionId, open]);
+    if (!open || type !== 'photos') return undefined;
+    let active = true;
+    setCheckingPhotos(true);
+    setPhotosError('');
+    void api.systemPhotos().then((status) => {
+      if (active) setPhotosStatus(status);
+    }).catch((error) => {
+      if (active) setPhotosError(error instanceof Error ? error.message : '无法检查系统图库');
+    }).finally(() => { if (active) setCheckingPhotos(false); });
+    return () => { active = false; };
+  }, [open, type]);
 
-  const selectedConnection = connections.find((item) => item.id === connectionId);
-  const canAuthorize = Boolean(baiduAuthConfig?.callbackOrigin
-    && (showCustomKeys ? appKey.trim() && secretKey.trim() : baiduAuthConfig.configured)
-    && !authorizing);
-
-  const changeCredentialMode = (custom: boolean) => {
-    setShowCustomKeys(custom);
-    setAppKey(''); setSecretKey('');
-    setAuthError('');
-  };
-
-  const openAuthorizationTab = () => {
-    const tab = window.open('about:blank', '_blank');
-    if (tab) tab.opener = null;
-    return tab;
-  };
-
-  const showAuthorization = (url: string, tab: Window | null) => {
-    if (tab && !tab.closed) tab.location.replace(url);
-    else setAuthorizationLink(url);
-    setAuthStarted(true);
-  };
+  const selectedConnection = connections.find((item) => item.id === connectionId) ?? connections[0];
 
   const chooseFolder = async () => {
     setSelectingFolder(true);
@@ -1604,88 +3007,73 @@ function NewNodeDialog({
     }
   };
 
-  const beginAuthorization = async () => {
-    if (!canAuthorize) return;
-    const tab = openAuthorizationTab();
-    setAuthorizing(true);
-    setAuthError('');
-    try {
-      const result = await api.createBaiduConnection(showCustomKeys ? {
-        appKey: appKey.trim(),
-        secretKey: secretKey.trim(),
-      } : {});
-      setConnections((current) => [
-        result.connection,
-        ...current.filter((item) => item.id !== result.connection.id),
-      ]);
-      setConnectionId(result.connection.id);
-      setRootPath('');
-      changeCredentialMode(false);
-      showAuthorization(result.authorization.url, tab);
-    } catch (error) {
-      tab?.close();
-      setAuthError(error instanceof Error ? error.message : '无法生成授权地址');
-    } finally {
-      setAuthorizing(false);
-    }
-  };
-
-  const restartAuthorization = async () => {
-    if (!connectionId || !baiduAuthConfig?.callbackOrigin) return;
-    const tab = openAuthorizationTab();
-    setAuthorizing(true);
-    setAuthError('');
-    setAuthorizationLink('');
-    setRootPath('');
-    try {
-      const result = await api.restartBaiduAuthorization(connectionId);
-      setConnections((current) => [
-        result.connection,
-        ...current.filter((item) => item.id !== result.connection.id),
-      ]);
-      showAuthorization(result.authorization.url, tab);
-    } catch (error) {
-      tab?.close();
-      setAuthError(error instanceof Error ? error.message : '无法重新发起授权');
-    } finally {
-      setAuthorizing(false);
-    }
-  };
-
   const changeType = (nextType: NodeType) => {
+    if (nextType === type) return;
+    photosRequest.current++;
     setType(nextType);
-    setFolderName('');
-    setRoot('');
-    setConnectionId('');
-    changeCredentialMode(false);
-    setAuthorizationLink('');
     setRootPath('');
-    setAuthStarted(false);
-    setAuthError('');
     setFolderError('');
   };
 
-  const submit = (event: FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canCreate) return;
+    if (type === 'photos') {
+      if (photosStatus?.state !== 'ready') {
+        const request = ++photosRequest.current;
+        setCheckingPhotos(true);
+        setPhotosError('');
+        try {
+          const next = await api.systemPhotos(true);
+          if (request !== photosRequest.current) return;
+          setPhotosStatus(next);
+          if (next.state !== 'ready') return;
+        } catch (error) {
+          if (request === photosRequest.current) setPhotosError(error instanceof Error ? error.message : '无法授权系统图库');
+          return;
+        } finally {
+          if (request === photosRequest.current) setCheckingPhotos(false);
+        }
+      }
+      await onCreated({ type }, {});
+      return;
+    }
     const config: Record<string, string> = type === 'folder'
       ? { root }
-      : { connectionId, rootPath };
+      : { connectionId: selectedConnection.id, rootPath };
     void onCreated({ type }, config);
   };
 
   const canCreate = !working && (type === 'folder' ? Boolean(root) && !selectingFolder
-    : selectedConnection?.state === 'authorized' && selectedConnection.authorizedPaths.includes(rootPath));
+    : type === 'photos' ? !checkingPhotos
+      : !loadingConnections && !authError && selectedConnection?.authorizedPaths.includes(rootPath));
+  const close = () => {
+    photosRequest.current++;
+    onClose();
+  };
 
   return (
-    <Dialog open={open} title="新建存储节点" eyebrow="节点图" onClose={onClose}>
-      <form className="dialog-form" onSubmit={submit}>
+    <Dialog
+      open={open}
+      title="新建存储节点"
+      eyebrow="节点图"
+      onClose={close}
+      headerAction={type === 'baidu' && (
+        <button type="button" className="dialog-head-link" onClick={onOpenAuthorization}>
+          <KeyRound size={14} aria-hidden="true" />管理授权
+        </button>
+      )}
+    >
+      <form className="dialog-form" onSubmit={(event) => void submit(event)}>
         <div className="type-selector">
-          <button type="button" className={type === 'folder' ? 'is-active' : ''} onClick={() => changeType('folder')}>
+          <button type="button" aria-pressed={type === 'folder'} className={type === 'folder' ? 'is-active' : ''} onClick={() => changeType('folder')}>
             <Folder size={19} /><span><strong>文件夹</strong><small>本地或挂载目录</small></span>
           </button>
-          <button type="button" className={type === 'baidu' ? 'is-active' : ''} onClick={() => changeType('baidu')}>
-            <ProviderIcon type="baidu" size={24} /><span><strong>百度网盘</strong><small>目录级授权</small></span>
+          <button type="button" aria-pressed={type === 'photos'} className={type === 'photos' ? 'is-active' : ''} onClick={() => changeType('photos')}>
+            <ProviderIcon type="photos" size={20} /><span><strong>系统图库</strong><small>macOS 照片 · 只读</small></span>
+          </button>
+          <button type="button" aria-pressed={type === 'baidu'} className={type === 'baidu' ? 'is-active' : ''} onClick={() => changeType('baidu')}>
+            <ProviderIcon type="baidu" size={24} /><span><strong>百度网盘</strong><small>使用已授权的目录</small></span>
           </button>
         </div>
         <div className="form-grid">
@@ -1705,114 +3093,62 @@ function NewNodeDialog({
               )}
               {folderError && <span className="field-error">{folderError}</span>}
             </div>
+          ) : type === 'photos' ? (
+            <div className="span-2 folder-picker">
+              {checkingPhotos ? <span className="field-hint" role="status">正在检查系统图库权限…</span>
+                : photosStatus?.state === 'ready' ? <span className="field-hint" role="status">系统图库已授权</span>
+                  : photosStatus?.authorization === 'notDetermined' && !photosError
+                    ? <span className="field-hint">创建时需在 macOS 中允许访问「照片」。</span>
+                    : <span className="field-error" role="alert">{photosError || photosStatus?.error}</span>}
+            </div>
           ) : (
             <>
-              {connections.length > 0 && (
+              {loadingConnections ? (
+                <span className="span-2 field-hint" role="status">正在读取百度授权…</span>
+              ) : authError ? (
+                <span className="span-2 field-error" role="alert">{authError}</span>
+              ) : connections.length ? (
                 <label className="span-2">
                   <span>百度网盘授权</span>
-                  <select value={connectionId} disabled={authorizing} onChange={(event) => {
+                  <select value={selectedConnection?.id ?? ''} onChange={(event) => {
                     setConnectionId(event.target.value);
-                    changeCredentialMode(false);
-                    setAuthorizationLink('');
                     setRootPath('');
-                    setAuthStarted(false);
                   }}>
-                    <option value="">新授权</option>
                     {connections.map((connection) => (
                       <option key={connection.id} value={connection.id}>
-                        {[connection.name, connection.authorizedPaths[0] || connection.appKeyHint,
-                          stateLabel(connection.state)].filter(Boolean).join(' · ')}
+                        {[connection.appName || connection.name, connection.authorizedPaths[0], connection.appKeyHint].filter(Boolean).join(' · ')}
                       </option>
                     ))}
                   </select>
                 </label>
-              )}
-              {!connectionId ? (
-                <>
-                  {showCustomKeys && (
-                    <>
-                      <label>
-                        <span>AppKey</span>
-                        <input autoComplete="off" spellCheck={false} value={appKey}
-                          disabled={authorizing} onChange={(event) => setAppKey(event.target.value)} />
-                      </label>
-                      <label>
-                        <span>SecretKey</span>
-                        <input type="password" autoComplete="new-password" value={secretKey}
-                          disabled={authorizing} onChange={(event) => setSecretKey(event.target.value)} />
-                      </label>
-                    </>
-                  )}
-                  <div className="span-2 oauth-step">
-                    {baiduAuthConfig?.configured || showCustomKeys ? (
-                      <button type="button" className="secondary-button"
-                        onClick={() => void beginAuthorization()} disabled={!canAuthorize}>
-                        {authorizing ? <LoaderCircle className="spin" size={16} /> : <ProviderIcon type="baidu" size={16} />}
-                        打开百度授权页
-                      </button>
-                    ) : baiduAuthConfig ? (
-                      <button type="button" className="secondary-button" onClick={() => changeCredentialMode(true)}>
-                        <ProviderIcon type="baidu" size={16} />填写应用凭据
-                      </button>
-                    ) : !authError && (
-                      <span role="status" className="field-hint">正在检查授权配置…</span>
-                    )}
-                    {baiduAuthConfig?.configured && (
-                      <button type="button" className="ghost-button" disabled={authorizing}
-                        onClick={() => changeCredentialMode(!showCustomKeys)}>
-                        {showCustomKeys ? '使用默认应用' : '使用自己的应用'}
-                      </button>
-                    )}
-                    {(authError || baiduAuthConfig?.error) && (
-                      <span className="field-error">{authError || baiduAuthConfig?.error}</span>
-                    )}
-                  </div>
-                </>
               ) : (
-                <>
-                  <div className="span-2 oauth-step">
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => void restartAuthorization()}
-                      disabled={authorizing || authStarted || !baiduAuthConfig?.callbackOrigin || selectedConnection?.requiresNewAuthorization}
-                    >
-                      {authorizing || authStarted ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
-                      {authStarted ? '等待授权回调'
-                        : selectedConnection?.state === 'authorized' ? '重新选择授权目录' : '重新授权'}
-                    </button>
-                    {authorizationLink && (
-                      <a href={authorizationLink} target="_blank" rel="noopener noreferrer">点击打开百度授权页</a>
-                    )}
-                    {(authError || selectedConnection?.authError || baiduAuthConfig?.error) && (
-                      <span className="field-error">{authError || selectedConnection?.authError || baiduAuthConfig?.error}</span>
-                    )}
-                  </div>
-                  {selectedConnection?.state === 'authorized' && (
-                    <label className="span-2">
-                      <span>节点目录</span>
-                      <select required value={rootPath} onChange={(event) => setRootPath(event.target.value)}>
-                        <option value="">请选择本次授权的目录</option>
-                        {selectedConnection.authorizedPaths.map((path) => (
-                          <option key={path} value={path}>{path}</option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                </>
+                <span className="span-2 field-hint">暂无可用的百度网盘授权。</span>
+              )}
+              {selectedConnection && !loadingConnections && !authError && (
+                <label className="span-2">
+                  <span>节点目录</span>
+                  <select required value={rootPath} onChange={(event) => setRootPath(event.target.value)}>
+                    <option value="">请选择本次授权的目录</option>
+                    {selectedConnection.authorizedPaths.map((path) => (
+                      <option key={path} value={path}>{path}</option>
+                    ))}
+                  </select>
+                </label>
               )}
             </>
           )}
-          <span className="span-2 field-hint">名称和节点 ID 自动生成，创建后可在节点设置中修改。</span>
+          {type !== 'photos' && <span className="span-2 field-hint">名称和节点 ID 自动生成，创建后可在节点设置中修改。</span>}
         </div>
         <footer className="dialog-actions">
-          <button type="button" className="ghost-button" onClick={onClose}>取消</button>
+          <button type="button" className="ghost-button" onClick={close}>取消</button>
           <button
             type="submit"
             className="primary-button"
             disabled={!canCreate}
           >
-            验证并创建
+            {type === 'photos' && photosStatus?.state !== 'ready'
+              ? photosStatus?.authorization === 'notDetermined' ? '授权并创建' : '检查权限并创建'
+              : '验证并创建'}
           </button>
         </footer>
       </form>

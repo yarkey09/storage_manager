@@ -16,7 +16,7 @@ function graphWithNodes() {
 
 test('graph supports access types and node CRUD', () => {
   const graph = new NodeGraph();
-  assert.deepEqual(graph.allowedTypes(), ['baidu', 'folder']);
+  assert.deepEqual(graph.allowedTypes(), ['baidu', 'folder', 'photos']);
   assert.deepEqual(
     graph.addNode({ id: 'photos', type: 'folder', name: 'Photos' }),
     {

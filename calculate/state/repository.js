@@ -2,6 +2,7 @@ import { chmod, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GRAPH_ERROR_CODES, graphError } from '../core/errors.js';
+import { DEFAULT_NODE_TYPES } from '../graph/node-graph.js';
 
 function json(value, fallback = {}) {
   if (value == null || value === '') return structuredClone(fallback);
@@ -12,12 +13,28 @@ function now() {
   return new Date().toISOString();
 }
 
-function indexedFileStats(db, nodeId) {
+const DUPLICATE_MEDIA_BITS = new Map([['image', 1], ['video', 2], ['other', 4]]);
+function duplicateMediaMask(files) {
+  return files.reduce((mask, file) => mask | (DUPLICATE_MEDIA_BITS.get(file.mediaType) ?? 4), 0);
+}
+
+function indexedFileStats(db, nodeId, rootPath) {
   if (!db.prepare('SELECT 1 FROM node_databases WHERE node_id = ?').get(nodeId)) return null;
   return db.prepare(`
-    SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes
-    FROM files WHERE node_id = ? AND kind = 'file'
-  `).get(nodeId);
+    SELECT COUNT(*) AS files, COALESCE(SUM(f.size), 0) AS bytes,
+      COUNT(CASE WHEN f.md5 IS NOT NULL AND TRIM(f.md5) <> '' THEN 1 END) AS fingerprintedFiles,
+      COUNT(CASE WHEN f.media_type = 'image' THEN 1 END) AS imageFiles,
+      COUNT(CASE WHEN f.media_type = 'video' THEN 1 END) AS videoFiles,
+      COUNT(CASE WHEN f.media_type IN ('image', 'video') THEN 1 END) AS mediaFiles,
+      COALESCE(SUM(CASE WHEN f.media_type IN ('image', 'video') THEN f.size END), 0) AS mediaBytes,
+      COUNT(CASE WHEN f.media_type IN ('image', 'video') AND EXISTS (
+        SELECT 1 FROM media_embeddings e
+        LEFT JOIN embedding_models m ON m.model_id = e.model_id
+        WHERE e.file_id = f.id AND COALESCE(m.algorithm, 'clip') = 'clip'
+      ) THEN 1 END) AS analyzedFiles
+    FROM files f WHERE f.node_id = ? AND f.kind = 'file'
+      AND (f.path = ? || f.name OR EXISTS (SELECT 1 FROM nodes n WHERE n.id = f.node_id AND n.type = 'photos'))
+  `).get(nodeId, rootPath ? `${rootPath.replace(/\/+$/, '')}/` : '');
 }
 
 async function restrictPermissions(path, mode) {
@@ -53,6 +70,7 @@ function publicBaiduConnection(row) {
   return {
     id: row.id,
     name: row.name,
+    appName: row.app_name ?? null,
     state: pending?.error ? 'error'
       : pending?.state ? 'authorizing'
         : token?.access_token ? (expired ? 'expired' : 'authorized')
@@ -80,10 +98,10 @@ export class CalculateRepository {
     }
   }
 
-  static readIndexedFileStats(file, nodeId) {
+  static readIndexedFileStats(file, nodeId, rootPath) {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      return indexedFileStats(db, nodeId);
+      return indexedFileStats(db, nodeId, rootPath);
     } finally {
       db.close();
     }
@@ -120,9 +138,38 @@ export class CalculateRepository {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS duplicate_cache (
+        scope TEXT PRIMARY KEY,
+        snapshot_id TEXT NOT NULL UNIQUE,
+        header_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS duplicate_cache_groups (
+        scope TEXT NOT NULL REFERENCES duplicate_cache(scope) ON DELETE CASCADE,
+        group_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        group_json TEXT NOT NULL,
+        PRIMARY KEY (scope, group_id),
+        UNIQUE (scope, position)
+      );
+      CREATE TABLE IF NOT EXISTS duplicate_cache_members (
+        file_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        PRIMARY KEY (file_id, scope, group_id),
+        FOREIGN KEY (scope, group_id) REFERENCES duplicate_cache_groups(scope, group_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS duplicate_cache_members_group ON duplicate_cache_members(scope, group_id);
+      CREATE TABLE IF NOT EXISTS background_tasks (
+        id TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        task_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS background_tasks_recent ON background_tasks(state, updated_at DESC);
       CREATE TABLE IF NOT EXISTS baidu_connections (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        app_name TEXT,
         config_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -139,6 +186,10 @@ export class CalculateRepository {
         node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
         config_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS directory_topologies (
+        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        snapshot_json TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS node_id_history (
         former_id TEXT PRIMARY KEY,
@@ -242,6 +293,21 @@ export class CalculateRepository {
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (!this.db.prepare('PRAGMA table_info(baidu_connections)').all().some(({ name }) => name === 'app_name')) {
+        this.db.exec('ALTER TABLE baidu_connections ADD COLUMN app_name TEXT');
+      }
+      if (!this.db.prepare('PRAGMA table_info(duplicate_cache_groups)').all().some(({ name }) => name === 'media_mask')) {
+        this.db.exec(`
+          ALTER TABLE duplicate_cache_groups ADD COLUMN media_mask INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE duplicate_cache_groups ADD COLUMN file_count INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE duplicate_cache_groups ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0;
+          UPDATE duplicate_cache_groups SET
+            media_mask = (SELECT SUM(DISTINCT CASE json_extract(value, '$.mediaType')
+              WHEN 'image' THEN 1 WHEN 'video' THEN 2 ELSE 4 END) FROM json_each(group_json, '$.files')),
+            file_count = json_array_length(group_json, '$.files'),
+            file_size = json_extract(group_json, '$.size');
+        `);
+      }
       // Keep earlier records in task history when an old database has multiple tasks per edge.
       this.db.exec(`
         UPDATE sync_tasks SET edge_id = NULL WHERE id IN (
@@ -281,6 +347,22 @@ export class CalculateRepository {
     `).run(key, String(value));
   }
 
+  listDirectoryTopologies() {
+    return this.db.prepare('SELECT node_id, snapshot_json FROM directory_topologies').all()
+      .map(({ node_id, snapshot_json }) => [node_id, JSON.parse(snapshot_json)]);
+  }
+
+  saveDirectoryTopology(nodeId, snapshot) {
+    this.db.prepare(`
+      INSERT INTO directory_topologies(node_id, snapshot_json) VALUES (?, ?)
+      ON CONFLICT(node_id) DO UPDATE SET snapshot_json = excluded.snapshot_json
+    `).run(nodeId, JSON.stringify(snapshot));
+  }
+
+  deleteDirectoryTopology(nodeId) {
+    this.db.prepare('DELETE FROM directory_topologies WHERE node_id = ?').run(nodeId);
+  }
+
   getFormerNodeIds(nodeId) {
     return this.db.prepare('SELECT former_id FROM node_id_history WHERE node_id = ?')
       .all(nodeId).map((row) => row.former_id);
@@ -291,27 +373,30 @@ export class CalculateRepository {
       .get(formerId)?.node_id ?? formerId;
   }
 
-  initializeNodeIndex(node, formerIds = []) {
+  initializeNodeIndex(node, formerIds = [], { importBaiduFileId, baiduRootPath } = {}) {
     const storedNodeId = this.getStateMeta('node_id');
     const previousId = storedNodeId && storedNodeId !== node.id ? storedNodeId : null;
-    if (previousId && !formerIds.includes(previousId)) {
+    const portable = previousId && !formerIds.includes(previousId) && importBaiduFileId;
+    if (previousId && !formerIds.includes(previousId) && !portable) {
       const error = new Error(`节点数据库属于其他节点：${storedNodeId}`);
       error.code = 'NODE_DATABASE_IDENTITY_MISMATCH';
       throw error;
     }
     this.saveGraph({
       revision: 1,
-      allowedTypes: ['folder', 'baidu'],
+      allowedTypes: [...DEFAULT_NODE_TYPES],
       allowCycles: false,
       nodes: [node],
       edges: [],
     }, {
       renamedNode: previousId ? { previousId, nextId: node.id } : null,
       indexNodeId: node.id,
+      rekeyIndexFiles: portable || null,
     });
     this.setStateMeta('database_role', 'node-index');
     this.setStateMeta('node_type', node.type);
     this.setStateMeta('schema_version', '1');
+    if (baiduRootPath) this.setStateMeta('baidu_root_path', baiduRootPath);
     this.db.exec(`
       PRAGMA wal_checkpoint(TRUNCATE);
       PRAGMA journal_mode = DELETE;
@@ -319,23 +404,25 @@ export class CalculateRepository {
     `);
   }
 
-  copyNodeIndexFrom(source, nodeId) {
-    const files = source.db.prepare('SELECT * FROM files WHERE node_id = ?').all(nodeId);
+  copyNodeIndexFrom(source, nodeId, { targetId = nodeId, mapFile = (row) => row } = {}) {
+    const mappings = new Map();
+    const files = source.db.prepare('SELECT * FROM files WHERE node_id = ?').all(nodeId).flatMap((row) => {
+      const mapped = mapFile(row);
+      if (!mapped) return [];
+      mappings.set(row.id, mapped.id);
+      return [{ ...row, ...mapped, node_id: targetId }];
+    });
     const database = source.db.prepare(
       'SELECT * FROM node_databases WHERE node_id = ?',
     ).get(nodeId);
     if (!files.length && !database) return false;
-    const fileIds = files.map((row) => row.id);
-    const placeholders = fileIds.map(() => '?').join(',');
-    const mediaItems = fileIds.length
-      ? source.db.prepare(`SELECT * FROM media_items WHERE file_id IN (${placeholders})`).all(...fileIds)
-      : [];
-    const embeddings = fileIds.length
-      ? source.db.prepare(`SELECT * FROM media_embeddings WHERE file_id IN (${placeholders})`).all(...fileIds)
-      : [];
-    const tags = fileIds.length
-      ? source.db.prepare(`SELECT * FROM media_tags WHERE file_id IN (${placeholders})`).all(...fileIds)
-      : [];
+    const selectMedia = (table) => source.db.prepare(`
+      SELECT media.* FROM ${table} media JOIN files ON files.id = media.file_id WHERE files.node_id = ?
+    `).all(nodeId).filter((row) => mappings.has(row.file_id))
+      .map((row) => ({ ...row, file_id: mappings.get(row.file_id) }));
+    const mediaItems = selectMedia('media_items');
+    const embeddings = selectMedia('media_embeddings');
+    const tags = selectMedia('media_tags');
     const modelIds = [...new Set([
       ...embeddings.map((row) => row.model_id),
       ...tags.map((row) => row.model_id),
@@ -365,7 +452,7 @@ export class CalculateRepository {
         this.db.prepare(`
           INSERT OR REPLACE INTO node_databases(node_id, scan_id, updated_at)
           VALUES (?, ?, ?)
-        `).run(database.node_id, database.scan_id, database.updated_at);
+        `).run(targetId, database.scan_id, database.updated_at);
       }
       const insertModel = this.db.prepare(`
         INSERT OR REPLACE INTO embedding_models(
@@ -431,7 +518,7 @@ export class CalculateRepository {
     ).get()?.value || 0);
     return {
       revision,
-      allowedTypes: ['folder', 'baidu'],
+      allowedTypes: [...DEFAULT_NODE_TYPES],
       allowCycles: false,
       nodes: this.db.prepare('SELECT * FROM nodes ORDER BY id').all().map((row) => ({
         id: row.id,
@@ -452,7 +539,7 @@ export class CalculateRepository {
     };
   }
 
-  saveGraph(snapshot, { renamedNode = null, indexNodeId = null } = {}) {
+  saveGraph(snapshot, { renamedNode = null, indexNodeId = null, rekeyIndexFiles = null } = {}) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const nodeIds = new Set(snapshot.nodes.map((node) => node.id));
@@ -482,6 +569,7 @@ export class CalculateRepository {
         this.db.prepare('DELETE FROM node_id_history WHERE former_id = ?').run(nextId);
         for (const [table, column] of [
           ['node_configs', 'node_id'],
+          ['directory_topologies', 'node_id'],
           ['node_id_history', 'node_id'],
           ['files', 'node_id'],
           ['node_databases', 'node_id'],
@@ -491,6 +579,20 @@ export class CalculateRepository {
           this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(nextId, previousId);
         }
         this.db.prepare('INSERT INTO node_id_history(former_id, node_id) VALUES (?, ?)').run(previousId, nextId);
+      }
+      if (rekeyIndexFiles) {
+        this.db.exec('PRAGMA defer_foreign_keys = ON');
+        const updates = [
+          ['files', 'id'],
+          ['media_items', 'file_id'],
+          ['media_embeddings', 'file_id'],
+          ['media_tags', 'file_id'],
+          ['duplicate_members', 'file_id'],
+        ].map(([table, column]) => this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`));
+        for (const { id, path } of this.db.prepare('SELECT id, path FROM files WHERE node_id = ?').all(indexNodeId)) {
+          const nextId = rekeyIndexFiles(path);
+          if (nextId !== id) for (const update of updates) update.run(nextId, id);
+        }
       }
       const upsertEdge = this.db.prepare(`
         INSERT INTO edges(id, source_id, target_id, enabled, policy_json, metadata_json)
@@ -551,12 +653,12 @@ export class CalculateRepository {
     return structuredClone(config || {});
   }
 
-  createBaiduConnection({ id, name, config }) {
+  createBaiduConnection({ id, name, appName = null, config }) {
     const timestamp = now();
     this.db.prepare(`
-      INSERT INTO baidu_connections(id, name, config_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(id, name, JSON.stringify(config || {}), timestamp, timestamp);
+      INSERT INTO baidu_connections(id, name, app_name, config_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(id, name, appName, JSON.stringify(config || {}), timestamp, timestamp);
     return this.getBaiduConnection(id);
   }
 
@@ -605,12 +707,17 @@ export class CalculateRepository {
     return this.getBaiduConnection(id);
   }
 
+  setBaiduConnectionAppName(id, appName) {
+    this.db.prepare('UPDATE baidu_connections SET app_name = ? WHERE id = ?').run(appName, id);
+    return this.getBaiduConnection(id);
+  }
+
   deleteBaiduConnection(id) {
     const result = this.db.prepare('DELETE FROM baidu_connections WHERE id = ?').run(id);
     return Boolean(result.changes);
   }
 
-  upsertFiles(nodeId, entries, scanId) {
+  upsertFiles(nodeId, entries, scanId, { catalogScope, invalidateMedia = [] } = {}) {
     const statement = this.db.prepare(`
       INSERT INTO files(
         id, node_id, path, name, kind, size, modified_at, md5, content_hash,
@@ -647,6 +754,11 @@ export class CalculateRepository {
         INSERT INTO node_databases(node_id, scan_id, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET scan_id = excluded.scan_id, updated_at = excluded.updated_at
       `).run(nodeId, scanId, now());
+      if (invalidateMedia.length) {
+        const remove = this.db.prepare('DELETE FROM media_items WHERE file_id = ?');
+        for (const id of invalidateMedia) remove.run(id);
+      }
+      if (catalogScope) this.setStateMeta('catalog_scope', catalogScope);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -670,10 +782,133 @@ export class CalculateRepository {
     return row ? rowToFile(row) : null;
   }
 
-  catalogFiles({ nodeId, mediaType, limit = 0, offset = 0 }) {
+  deleteIndexedFile(nodeId, fileId) {
+    this.db.prepare("DELETE FROM files WHERE node_id = ? AND id = ? AND kind = 'file'").run(nodeId, fileId);
+  }
+
+  duplicateFileCount(nodeId) {
+    return this.db.prepare(`
+      SELECT COUNT(*) AS total FROM files WHERE node_id = ? AND path > '' AND kind = 'file'
+        AND (content_hash <> '' OR md5 <> '')
+    `).get(nodeId).total;
+  }
+
+  saveDuplicateCache(header, groups) {
+    const scope = header.nodeId ?? '';
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM duplicate_cache WHERE scope = ?').run(scope);
+      this.db.prepare('INSERT INTO duplicate_cache VALUES (?, ?, ?)').run(scope, header.id, JSON.stringify(header));
+      const insert = this.db.prepare(`
+        INSERT INTO duplicate_cache_groups(scope, group_id, position, group_json, media_mask, file_count, file_size)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      const member = this.db.prepare('INSERT INTO duplicate_cache_members VALUES (?, ?, ?)');
+      groups.forEach((group, position) => {
+        insert.run(scope, group.id, position, JSON.stringify(group), duplicateMediaMask(group.files), group.files.length, group.size);
+        for (const { id } of group.files) member.run(id, scope, group.id);
+      });
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  getDuplicateCache(snapshotId, nodeId = null) {
+    const row = snapshotId
+      ? this.db.prepare('SELECT header_json FROM duplicate_cache WHERE snapshot_id = ?').get(snapshotId)
+      : this.db.prepare('SELECT header_json FROM duplicate_cache WHERE scope = ?').get(nodeId ?? '');
+    return row ? JSON.parse(row.header_json) : null;
+  }
+
+  duplicateCacheStats(nodeId, mediaType) {
+    return this.db.prepare(`
+      SELECT COUNT(*) AS totalGroups, COALESCE(SUM(file_count), 0) AS totalFiles,
+        COALESCE(SUM((file_count - 1) * file_size), 0) AS reclaimable
+      FROM duplicate_cache_groups WHERE scope = ? AND (media_mask & ?) <> 0
+    `).get(nodeId ?? '', DUPLICATE_MEDIA_BITS.get(mediaType) ?? 7);
+  }
+
+  duplicateCachePage(nodeId, offset, limit, mediaType) {
+    const bit = DUPLICATE_MEDIA_BITS.get(mediaType);
+    return this.db.prepare(`
+      SELECT group_json FROM duplicate_cache_groups WHERE scope = ? ${bit ? 'AND (media_mask & ?) <> 0' : ''}
+      ORDER BY position LIMIT ? OFFSET ?
+    `).all(nodeId ?? '', ...(bit ? [bit] : []), limit, offset).map(({ group_json }) => JSON.parse(group_json));
+  }
+
+  getDuplicateCacheGroup(nodeId, groupId) {
+    const row = this.db.prepare('SELECT group_json FROM duplicate_cache_groups WHERE scope = ? AND group_id = ?')
+      .get(nodeId ?? '', groupId);
+    return row ? JSON.parse(row.group_json) : null;
+  }
+
+  updateDuplicateCachesAfterDeletion(deleted, newId) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ids = JSON.stringify([...deleted]);
+      const matches = this.db.prepare(`
+        SELECT g.scope, g.group_json, c.header_json FROM (
+          SELECT DISTINCT scope, group_id FROM duplicate_cache_members
+          WHERE file_id IN (SELECT value FROM json_each(?))
+        ) m JOIN duplicate_cache_groups g USING (scope, group_id) JOIN duplicate_cache c USING (scope)
+      `).all(ids);
+      const update = this.db.prepare('UPDATE duplicate_cache SET snapshot_id = ?, header_json = ? WHERE scope = ?');
+      const updateGroup = this.db.prepare(`
+        UPDATE duplicate_cache_groups SET group_json = ?, media_mask = ?, file_count = ? WHERE scope = ? AND group_id = ?
+      `);
+      const removeGroup = this.db.prepare('DELETE FROM duplicate_cache_groups WHERE scope = ? AND group_id = ?');
+      const headers = new Map();
+      for (const row of matches) {
+        const group = JSON.parse(row.group_json);
+        const files = group.files.filter(({ id }) => !deleted.has(id));
+        const removed = group.files.length - files.length;
+        if (!removed) continue;
+        if (!headers.has(row.scope)) headers.set(row.scope, JSON.parse(row.header_json));
+        const header = headers.get(row.scope);
+        header.checkedCount -= removed;
+        header.totalFiles -= files.length > 1 ? removed : group.files.length;
+        header.reclaimable -= Math.min(removed, group.files.length - 1) * group.size;
+        if (files.length > 1) {
+          updateGroup.run(JSON.stringify({ ...group, files }), duplicateMediaMask(files), files.length, row.scope, group.id);
+        } else {
+          header.totalGroups -= 1;
+          removeGroup.run(row.scope, group.id);
+        }
+      }
+      this.db.prepare('DELETE FROM duplicate_cache_members WHERE file_id IN (SELECT value FROM json_each(?))').run(ids);
+      for (const [scope, header] of headers) {
+        header.id = newId();
+        update.run(header.id, JSON.stringify(header), scope);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  duplicateFileBatch(nodeId, after, limit, pathsOnly = false) {
+    return this.db.prepare(`
+      SELECT ${pathsOnly ? 'path' : `id, node_id AS nodeId, path, name, size, modified_at AS modifiedAt,
+        md5, content_hash AS contentHash, media_type AS mediaType, indexed_at AS indexedAt`}
+      FROM files WHERE node_id = ? AND path > ? AND kind = 'file'
+        AND (content_hash <> '' OR md5 <> '')
+      ORDER BY path LIMIT ?
+    `).all(nodeId, after, limit);
+  }
+
+  catalogFiles({ nodeId, mediaType, rawTags = null, limit = 0, offset = 0, excludedIds = [] }) {
+    if (rawTags?.length === 0) return { total: 0, files: [] };
     const filter = mediaType === 'other' ? 'AND media_type IS NULL' : mediaType ? 'AND media_type = ?' : '';
     const params = filter.includes('?') ? [nodeId, mediaType] : [nodeId];
-    const where = `WHERE node_id = ? AND kind = 'file' ${filter}`;
+    const tagFilter = rawTags ? `AND EXISTS (
+      SELECT 1 FROM media_tags t WHERE t.file_id = files.id AND t.tag IN (SELECT value FROM json_each(?))
+    )` : '';
+    const where = `WHERE node_id = ? AND kind = 'file' ${filter} AND id NOT IN (SELECT value FROM json_each(?)) ${tagFilter}`;
+    params.push(JSON.stringify(excludedIds));
+    if (rawTags) params.push(JSON.stringify(rawTags));
     const { total } = this.db.prepare(`SELECT COUNT(*) AS total FROM files ${where}`).get(...params);
     const files = limit ? this.db.prepare(`
       SELECT id, name, path, node_id AS nodeId, size, modified_at AS modifiedAt, media_type AS mediaType
@@ -682,27 +917,116 @@ export class CalculateRepository {
     return { total, files };
   }
 
-  catalogModels({ nodeId, mediaType }) {
+  cleanupCandidates({ nodeId, category, minBytes, local, excludedIds }) {
+    const params = [nodeId, JSON.stringify(excludedIds)];
+    let match;
+    let reason;
+    if (category === 'large') {
+      params.push(minBytes);
+      match = 'f.size >= ?';
+      reason = "'size'";
+    } else if (category === 'quality') {
+      match = `m.width > 0 AND m.height > 0 AND (
+        (${local ? "f.media_type = 'image' AND MAX(m.width, m.height) < 800" : '0'})
+        OR (f.media_type = 'video' AND MIN(m.width, m.height) < 480)
+      )`;
+      reason = "'resolution'";
+    } else {
+      const nameMatch = `(
+        LOWER(f.name) GLOB 'screenshot*' OR LOWER(f.name) GLOB 'screen shot*'
+        OR LOWER(f.name) GLOB 'screen-shot*' OR LOWER(f.name) GLOB 'screen_shot*'
+        OR f.name GLOB '截屏*' OR f.name GLOB '截图*' OR f.name GLOB '屏幕快照*'
+        OR f.name GLOB '屏幕截图*' OR LOWER(f.name) GLOB 'wx_camera_screenshot*'
+      )`;
+      match = `f.media_type = 'image' AND (${nameMatch} OR EXISTS (
+        SELECT 1 FROM media_tags AS t WHERE t.file_id = f.id AND t.tag = '屏幕截图'
+      ))`;
+      reason = `CASE WHEN ${nameMatch} THEN 'filename' ELSE 'tag' END`;
+    }
+    const from = `FROM files AS f ${category === 'quality' ? 'JOIN media_items AS m ON m.file_id = f.id AND m.type = f.media_type' : ''}
+      WHERE f.node_id = ? AND f.kind = 'file' AND f.id NOT IN (SELECT value FROM json_each(?)) AND (${match})`;
+    const { total } = this.db.prepare(`SELECT COUNT(*) AS total ${from}`).get(...params);
+    const rows = this.db.prepare(`
+      SELECT f.id, f.name, f.path, f.node_id AS nodeId, f.size, f.modified_at AS modifiedAt, f.indexed_at AS indexedAt,
+        f.media_type AS mediaType, ${reason} AS reason
+        ${category === 'quality' ? ', m.width, m.height' : ''}
+      ${from} ORDER BY f.size DESC, f.id
+    `).iterate(...params);
+    return { total, rows };
+  }
+
+  searchCatalogText({ nodeId, mediaType, query, location, nodePath, tagOverrides, match, limit, excludedIds }) {
+    const filter = mediaType === 'other' ? 'AND f.media_type IS NULL' : mediaType ? 'AND f.media_type = ?' : '';
+    const scope = `f.node_id = ? AND f.kind = 'file' ${filter} AND f.id NOT IN (SELECT value FROM json_each(?))`;
+    const scopeParams = [...(filter.includes('?') ? [nodeId, mediaType] : [nodeId]), JSON.stringify(excludedIds)];
+    const columns = 'f.id, f.name, f.path, f.node_id AS nodeId, f.size, f.modified_at AS modifiedAt, f.media_type AS mediaType';
+    const names = this.db.prepare(`
+      WITH input AS (SELECT LOWER(?) AS query, REPLACE(LOWER(?), ' / ', '/') AS pathQuery,
+        LOWER(?) AS root, LOWER(?) AS nodePath),
+      matches AS (
+        SELECT ${columns}, CASE
+          WHEN LOWER(f.name) = query THEN 4
+          WHEN INSTR(LOWER(f.name), query) = 1 THEN 3
+          WHEN INSTR(LOWER(f.name), query) > 0 THEN 2
+          WHEN INSTR(LOWER(f.path), pathQuery) > 0
+            OR (INSTR(pathQuery, '/') > 0 AND INSTR(root || '/' || LOWER(f.path), pathQuery) > 0)
+            OR INSTR(nodePath || '/' || LOWER(f.path), pathQuery) > 0 THEN 1
+          ELSE 0 END AS strength
+        FROM files f CROSS JOIN input WHERE ${scope}
+      )
+      SELECT * FROM matches WHERE ${match === 'path' ? 'strength = 1' : match === 'filename' ? 'strength > 1' : 'strength > 0'}
+      ORDER BY strength DESC, LENGTH(name), id LIMIT ?
+    `).all(query, query, (location || '').replace(/\/+$/, ''), (nodePath || '').replaceAll(' / ', '/'), ...scopeParams, limit);
+    const tags = mediaType === 'other' ? [] : this.db.prepare(`
+      WITH input AS (SELECT LOWER(?) AS query),
+      displayed AS (
+        SELECT ${columns}, LOWER(CASE WHEN edit.key IS NULL THEN t.tag ELSE edit.value END) AS tag
+        FROM files f JOIN media_tags t ON t.file_id = f.id
+        LEFT JOIN json_each(?) edit ON edit.key = t.tag
+        WHERE ${scope}
+      )
+      SELECT id, name, path, nodeId, size, modifiedAt, mediaType,
+        MAX(CASE WHEN tag = query THEN 2 ELSE 1 END) AS strength
+      FROM displayed CROSS JOIN input WHERE INSTR(tag, query) > 0
+      GROUP BY id ORDER BY strength DESC, LENGTH(name), id LIMIT ?
+    `).all(query, JSON.stringify(Object.fromEntries(tagOverrides)), ...scopeParams, limit);
+    return { names, tags };
+  }
+
+  catalogModels({ nodeId, mediaType, excludedIds = [] }) {
     return this.db.prepare(`
       SELECT DISTINCT e.model_id AS modelId
       FROM media_embeddings e
       JOIN files f ON f.id = e.file_id
       JOIN media_items m ON m.file_id = f.id
       WHERE f.node_id = ? AND f.kind = 'file' AND (? IS NULL OR m.type = ?)
-    `).all(nodeId, mediaType, mediaType).map(({ modelId }) => modelId);
+        AND f.id NOT IN (SELECT value FROM json_each(?))
+    `).all(nodeId, mediaType, mediaType, JSON.stringify(excludedIds)).map(({ modelId }) => modelId);
   }
 
-  deleteMediaForFiles(fileIds) {
-    if (!fileIds.length) return;
-    const statement = this.db.prepare('DELETE FROM media_items WHERE file_id = ?');
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const fileId of fileIds) statement.run(fileId);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
+  catalogAnalysis(fileIds, tagOverrides) {
+    const rows = new Map(fileIds.map((id) => [id, { clipVectors: 0, clipModels: [], tags: new Set() }]));
+    if (!rows.size) return rows;
+    const params = [...rows.keys()];
+    const placeholders = params.map(() => '?').join(', ');
+    for (const { fileId, modelId, vectors } of this.db.prepare(`
+      SELECT e.file_id AS fileId, e.model_id AS modelId, COUNT(*) AS vectors
+      FROM media_embeddings e LEFT JOIN embedding_models m ON m.model_id = e.model_id
+      WHERE e.file_id IN (${placeholders}) AND COALESCE(m.algorithm, 'clip') = 'clip'
+      GROUP BY e.file_id, e.model_id ORDER BY e.model_id
+    `).all(...params)) {
+      const summary = rows.get(fileId);
+      summary.clipVectors += vectors;
+      summary.clipModels.push(modelId);
     }
+    for (const { fileId, tag } of this.db.prepare(`
+      SELECT file_id AS fileId, tag FROM media_tags
+      WHERE file_id IN (${placeholders}) ORDER BY file_id, score DESC, tag
+    `).iterate(...params)) {
+      const name = tagOverrides.has(tag) ? tagOverrides.get(tag) : tag;
+      if (name !== null) rows.get(fileId).tags.add(name);
+    }
+    return rows;
   }
 
   getNodeDatabase(nodeId) {
@@ -720,8 +1044,47 @@ export class CalculateRepository {
     };
   }
 
-  getIndexedFileStats(nodeId) {
-    return indexedFileStats(this.db, nodeId);
+  getIndexedFileStats(nodeId, rootPath) {
+    return indexedFileStats(this.db, nodeId, rootPath);
+  }
+
+  listDirectFilePage(nodeId, prefix, start, limit, photos) {
+    return this.db.prepare(`
+      SELECT * FROM files WHERE node_id = ? AND (? OR path = ? || name)
+      ORDER BY ${photos ? 'modified_at DESC, path' : "(kind = 'directory') DESC, name COLLATE NOCASE, path"}
+      LIMIT ? OFFSET ?
+    `).all(nodeId, Number(photos), prefix, limit, start).map(rowToFile);
+  }
+
+  getNodePanelSummary(nodeId, prefix, photos, tagOverrides) {
+    const files = this.db.prepare(`
+      SELECT COUNT(*) AS entries, COUNT(CASE WHEN kind = 'file' THEN 1 END) AS files,
+        COUNT(CASE WHEN kind = 'directory' THEN 1 END) AS directories,
+        COALESCE(SUM(CASE WHEN kind = 'file' THEN size END), 0) AS bytes,
+        COUNT(CASE WHEN kind = 'file' AND md5 <> '' THEN 1 END) AS fingerprintedFiles,
+        COUNT(CASE WHEN kind = 'file' AND content_hash <> '' THEN 1 END) AS contentHashedFiles,
+        COUNT(CASE WHEN kind = 'file' AND media_type IS NOT NULL THEN 1 END) AS mediaFiles
+      FROM files WHERE node_id = ?
+    `).get(nodeId);
+    const embeddings = this.db.prepare(`
+      SELECT COUNT(*) AS embeddingVectors, COUNT(DISTINCT e.file_id) AS embeddedFiles
+      FROM media_embeddings e JOIN files f ON f.id = e.file_id WHERE f.node_id = ?
+    `).get(nodeId);
+    const tags = this.db.prepare(`
+      WITH overrides AS (SELECT key, value FROM json_each(?)),
+        resolved AS (
+          SELECT DISTINCT t.file_id, CASE WHEN o.key IS NULL THEN t.tag ELSE o.value END AS name
+          FROM media_tags t JOIN files f ON f.id = t.file_id
+          LEFT JOIN overrides o ON o.key = t.tag WHERE f.node_id = ?
+        )
+      SELECT COUNT(*) AS tags, COUNT(DISTINCT file_id) AS classifiedFiles FROM resolved WHERE name IS NOT NULL
+    `).get(JSON.stringify(Object.fromEntries(tagOverrides)), nodeId);
+    const pendingMediaTypes = this.db.prepare(`
+      SELECT DISTINCT media_type AS type FROM files f
+      WHERE f.node_id = ? AND f.kind = 'file' AND f.media_type IS NOT NULL AND (? OR f.path = ? || f.name)
+        AND NOT EXISTS (SELECT 1 FROM media_embeddings e WHERE e.file_id = f.id)
+    `).all(nodeId, Number(photos), prefix).map(({ type }) => type);
+    return { summary: { ...files, ...embeddings, ...tags }, pendingMediaTypes };
   }
 
   *mediaTagAssignments(nodeId) {
@@ -732,8 +1095,8 @@ export class CalculateRepository {
     `).iterate(nodeId);
   }
 
-  getNodeComputeIndex(nodeId, tagOverrides = new Map()) {
-    const models = this.db.prepare(`
+  getNodeComputeIndex(nodeId, tagOverrides = new Map(), fileIds = null) {
+    const models = fileIds ? [] : this.db.prepare(`
       SELECT e.model_id, COALESCE(m.algorithm, 'clip') algorithm,
         MAX(e.dim) dim, COUNT(*) vectors, COUNT(DISTINCT e.file_id) files
       FROM media_embeddings e
@@ -749,20 +1112,22 @@ export class CalculateRepository {
       vectors: row.vectors,
       files: row.files,
     }));
+    const selected = fileIds ? `AND f.id IN (${fileIds.map(() => '?').join(',') || 'NULL'})` : '';
+    const params = [nodeId, ...(fileIds || [])];
     const embeddingRows = this.db.prepare(`
       SELECT e.file_id, COUNT(*) vectors, GROUP_CONCAT(DISTINCT e.model_id) model_ids
       FROM media_embeddings e
       JOIN files f ON f.id = e.file_id
-      WHERE f.node_id = ?
+      WHERE f.node_id = ? ${selected}
       GROUP BY e.file_id
-    `).all(nodeId);
+    `).all(...params);
     const tagRows = this.db.prepare(`
       SELECT t.file_id, t.model_id, t.tag, t.score, t.category
       FROM media_tags t
       JOIN files f ON f.id = t.file_id
-      WHERE f.node_id = ?
+      WHERE f.node_id = ? ${selected}
       ORDER BY t.file_id, t.score DESC, t.tag
-    `).all(nodeId);
+    `).all(...params);
     const fileIndexes = {};
     const seenTags = new Map();
     for (const row of embeddingRows) {
@@ -894,6 +1259,26 @@ export class CalculateRepository {
     return row ? this.#task(row) : null;
   }
 
+  saveBackgroundTask(task, finished = false) {
+    this.db.prepare(`
+      INSERT INTO background_tasks (id, state, updated_at, task_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at, task_json = excluded.task_json
+    `).run(task.id, task.state, task.updatedAt, JSON.stringify(task));
+    if (finished) this.db.prepare(`
+      DELETE FROM background_tasks WHERE id IN (
+        SELECT id FROM background_tasks WHERE state NOT IN ('pending', 'running')
+        ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET 300
+      )
+    `).run();
+  }
+
+  listBackgroundTasks(activeOnly = false) {
+    return this.db.prepare(activeOnly
+      ? "SELECT task_json FROM background_tasks WHERE state IN ('pending', 'running')"
+      : 'SELECT task_json FROM background_tasks ORDER BY updated_at DESC, rowid DESC'
+    ).all().map(({ task_json }) => json(task_json));
+  }
+
   listSyncTasks({ state = null } = {}) {
     const rows = state
       ? this.db.prepare('SELECT * FROM sync_tasks WHERE state = ? ORDER BY created_at').all(state)
@@ -999,7 +1384,7 @@ export class CalculateRepository {
     }
   }
 
-  searchMedia({ modelId, vector = null, text = null, limit = 20, nodeId = null, mediaType = null, tagOverrides = new Map() }) {
+  searchMedia({ modelId, vector = null, text = null, limit = 20, nodeId = null, mediaType = null, tagOverrides = new Map(), excludedIds = [] }) {
     const capped = Math.max(1, Math.min(100, Number(limit) || 20));
     if (vector) {
       const query = Float32Array.from(vector);
@@ -1010,7 +1395,8 @@ export class CalculateRepository {
         JOIN media_items m ON m.file_id = e.file_id
         JOIN files f ON f.id = e.file_id
         WHERE e.model_id = ? AND (? IS NULL OR f.node_id = ?) AND (? IS NULL OR m.type = ?)
-      `).iterate(modelId, nodeId, nodeId, mediaType, mediaType);
+          AND f.id NOT IN (SELECT value FROM json_each(?))
+      `).iterate(modelId, nodeId, nodeId, mediaType, mediaType, JSON.stringify(excludedIds));
       const best = new Map();
       for (const row of rows) {
         if (row.dim !== query.length) continue;
@@ -1052,8 +1438,11 @@ export class CalculateRepository {
       JOIN files f ON f.id = t.file_id
       LEFT JOIN json_each(?) override ON override.key = t.tag
       WHERE t.model_id = ? AND (CASE WHEN override.key IS NULL THEN t.tag ELSE override.value END) LIKE ?
+        AND (? IS NULL OR f.node_id = ?) AND (? IS NULL OR m.type = ?)
+        AND f.id NOT IN (SELECT value FROM json_each(?))
       GROUP BY t.file_id ORDER BY score DESC LIMIT ?
-    `).all(JSON.stringify(Object.fromEntries(tagOverrides)), modelId, pattern, capped).map((row) => ({
+    `).all(JSON.stringify(Object.fromEntries(tagOverrides)), modelId, pattern, nodeId, nodeId,
+      mediaType, mediaType, JSON.stringify(excludedIds), capped).map((row) => ({
       fileId: row.file_id,
       nodeId: row.node_id,
       path: row.path,

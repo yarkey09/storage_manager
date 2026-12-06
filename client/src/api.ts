@@ -1,26 +1,36 @@
 import type {
   AnalysisMediaType,
   BaiduConnection,
-  CatalogFile,
+  BaiduConnectionEntry,
   CatalogMediaType,
+  CatalogMatch,
   CatalogPage,
+  CatalogSearchResult,
+  CleanupCategory,
+  CleanupPage,
+  DuplicateCheckResult,
+  DuplicateCleanupResult,
   DuplicateGroup,
+  DuplicateNode,
+  DirectoryTopology,
   GraphEdge,
   GraphNode,
   GraphSnapshot,
   MediaAnalysisStatus,
   MediaAnalyses,
   MediaTagList,
+  MountedVolume,
   NodeContent,
   NodeDatabase,
   NodeStatus,
+  BackgroundTask,
   SyncTask,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
-export function mediaContentUrl(fileId: string, timestampS?: number) {
-  const base = `${API_BASE}/api/media/files/${encodeURIComponent(fileId)}/content`;
+export function mediaContentUrl(fileId: string, timestampS?: number, retry: boolean | number = false) {
+  const base = `${API_BASE}/api/media/files/${encodeURIComponent(fileId)}/content${retry ? `?retry=${Number(retry)}` : ''}`;
   return timestampS == null ? base : `${base}#t=${Math.max(0, timestampS)}`;
 }
 
@@ -33,6 +43,12 @@ export function catalogThumbnailUrl(fileId: string) {
   return `${API_BASE}/api/catalog/files/${encodeURIComponent(fileId)}/thumbnail`;
 }
 
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -43,7 +59,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(body.message || `请求失败 (${response.status})`);
+    throw new ApiRequestError(body.message || `请求失败 (${response.status})`, response.status);
   }
   return body as T;
 }
@@ -54,7 +70,15 @@ export const api = {
     request<{ id: string; name: string; path: string }>('/api/system/select-folder', {
       method: 'POST',
     }),
+  systemPhotos: (authorize = false) =>
+    request<NodeStatus>('/api/system/photos', authorize ? { method: 'POST' } : undefined),
   graph: () => request<GraphSnapshot>('/api/graph'),
+  directoryTopologies: (signal?: AbortSignal) =>
+    request<{ directories: Record<string, DirectoryTopology>; analysisRunning: boolean }>('/api/graph/directories', { signal }),
+  discoverDirectories: (id: string) =>
+    request<{ directories: Record<string, DirectoryTopology> }>(`/api/nodes/${encodeURIComponent(id)}/directories`, {
+      method: 'POST',
+    }),
   createNode: (
     node: Pick<GraphNode, 'type'>,
     config: Record<string, string>,
@@ -64,16 +88,23 @@ export const api = {
       body: JSON.stringify({ node, config }),
     }),
   baiduConnections: () =>
-    request<{ connections: BaiduConnection[] }>('/api/baidu/connections'),
+    request<{ connections: BaiduConnectionEntry[] }>('/api/baidu/connections'),
+  mountedVolumes: () =>
+    request<{ supported: boolean; volumes: MountedVolume[] }>('/api/system/volumes'),
   baiduAuthorizationStatus: () =>
     request<{
       configured: boolean;
       callbackOrigin: string | null;
+      defaultAppName: string | null;
       error: string | null;
     }>('/api/baidu/config'),
-  baiduConnection: (id: string) =>
-    request<BaiduConnection>(`/api/baidu/connections/${encodeURIComponent(id)}`),
-  createBaiduConnection: (config: { appKey: string; secretKey: string } | Record<string, never>) =>
+  deleteBaiduConnection: (id: string) =>
+    request<{ deleted: boolean }>(`/api/baidu/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  setBaiduConnectionAppName: (id: string, appName: string) =>
+    request<BaiduConnection>(`/api/baidu/connections/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ appName }),
+    }),
+  createBaiduConnection: (config: { appName: string; appKey: string; secretKey: string } | Record<string, never>) =>
     request<{
       connection: BaiduConnection;
       authorization: { url: string; redirectUri: string; scope: string };
@@ -104,24 +135,38 @@ export const api = {
     request(`/api/graph/edges/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   nodeStatus: (id: string) =>
     request<NodeStatus>(`/api/nodes/${encodeURIComponent(id)}/status`),
-  nodeContent: (id: string, path?: string) => {
-    const query = path ? `?path=${encodeURIComponent(path)}` : '';
-    return request<NodeContent>(`/api/nodes/${encodeURIComponent(id)}/content${query}`);
+  nodeContent: async (id: string, path: string | undefined, start: number, save: boolean, cached: boolean) => {
+    const query = new URLSearchParams({ start: String(start), ...(path ? { path } : {}), ...(cached ? { cached: '1' } : {}) });
+    const content = await request<NodeContent>(`/api/nodes/${encodeURIComponent(id)}/content?${query}`, {
+      method: save ? 'POST' : 'GET', signal: AbortSignal.timeout(25_000),
+    });
+    // The development client can reload before a running calculate server is restarted.
+    if (content.start === undefined) return {
+      ...content, start: 0, nextStart: null, inventoryNodeId: content.inventory?.nodeId ?? id,
+    };
+    return content;
   },
-  nodeDatabase: (id: string) =>
-    request<NodeDatabase>(`/api/nodes/${encodeURIComponent(id)}/database`),
+  nodeContentIndex: (id: string, paths: string[], signal?: AbortSignal) =>
+    request<NodeDatabase>(`/api/nodes/${encodeURIComponent(id)}/content-index`, {
+      method: 'POST', body: JSON.stringify({ paths }), signal,
+    }),
   updateNodeDatabase: (id: string) =>
-    request<NodeDatabase>(`/api/nodes/${encodeURIComponent(id)}/database`, {
+    request<{ ok: true }>(`/api/nodes/${encodeURIComponent(id)}/database?compact=1`, {
       method: 'PUT',
     }),
   publishNodeIndex: (id: string) =>
-    request<NodeDatabase>(`/api/nodes/${encodeURIComponent(id)}/publish-index`, { method: 'POST' }),
+    request<{ ok: true }>(`/api/nodes/${encodeURIComponent(id)}/publish-index?compact=1`, { method: 'POST' }),
   mediaAnalysisStatus: (id: string) =>
     request<{ analyses?: MediaAnalyses; analysis?: MediaAnalysisStatus | null }>(`/api/nodes/${encodeURIComponent(id)}/media-analysis`),
-  startMediaAnalysis: (id: string, mediaType: AnalysisMediaType, retry: boolean) =>
+  startMediaAnalysis: (id: string, mediaType: AnalysisMediaType, retry: boolean, downloadPhotosOriginal = false) =>
     request<{ analysis: MediaAnalysisStatus }>(`/api/nodes/${encodeURIComponent(id)}/media-analysis`, {
       method: 'POST',
-      body: JSON.stringify({ mediaType, retry }),
+      body: JSON.stringify({ mediaType, retry, downloadPhotosOriginal }),
+    }),
+  downloadPhotosPreview: (fileId: string) =>
+    request<{ ready: boolean }>(`/api/media/files/${encodeURIComponent(fileId)}/content`, {
+      method: 'POST',
+      body: JSON.stringify({ downloadPhotosOriginal: true }),
     }),
   configureNode: (id: string, config: Record<string, string>) =>
     request<NodeStatus>(`/api/nodes/${encodeURIComponent(id)}/config`, {
@@ -132,6 +177,8 @@ export const api = {
     request<{ nodeId: string; count: number }>(`/api/nodes/${encodeURIComponent(id)}/scan`, {
       method: 'POST',
     }),
+  backgroundTasks: (signal?: AbortSignal) =>
+    request<{ tasks: BackgroundTask[] }>('/api/background-tasks', { signal }),
   syncTasks: (state?: string) =>
     request<{ tasks: SyncTask[] }>(`/api/sync-tasks${state ? `?state=${state}` : ''}`),
   updateSyncTask: (id: string, patch: Partial<SyncTask>) =>
@@ -139,13 +186,36 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  duplicates: () => request<{ groups: DuplicateGroup[] }>('/api/duplicates'),
-  refreshDuplicates: () =>
-    request<{ groups: DuplicateGroup[] }>('/api/duplicates/refresh', { method: 'POST' }),
+  duplicateNodes: (signal: AbortSignal) =>
+    request<{ nodes: DuplicateNode[] }>('/api/duplicates/nodes', { signal }),
+  duplicateProgress: (signal: AbortSignal) =>
+    request<{ task: Pick<BackgroundTask, 'nodeId' | 'phase' | 'progress'> | null }>('/api/duplicates/progress', { signal }),
+  refreshDuplicates: (nodeId: string, mediaType: CatalogMediaType | null) =>
+    request<DuplicateCheckResult>(`/api/duplicates/pages/refresh?${new URLSearchParams({ nodeId, ...(mediaType ? { mediaType } : {}) })}`, { method: 'POST' }),
+  cachedDuplicates: (nodeId: string, mediaType: CatalogMediaType | null, signal?: AbortSignal) =>
+    request<DuplicateCheckResult | null>(`/api/duplicates/pages?${new URLSearchParams({ nodeId, ...(mediaType ? { mediaType } : {}) })}`, { signal }),
+  duplicatePage: (snapshot: string, offset: number, mediaType: CatalogMediaType | null) =>
+    request<DuplicateCheckResult>(`/api/duplicates/pages?${new URLSearchParams({ snapshot, offset: String(offset), ...(mediaType ? { mediaType } : {}) })}`),
+  duplicateGroupPage: (snapshot: string, group: string, offset: number) =>
+    request<DuplicateGroup>(`/api/duplicates/pages?${new URLSearchParams({ snapshot, group, offset: String(offset) })}`),
+  keepDuplicateBase: (snapshotId: string, groupId: string, baseId: string, copyCount: number, offset: number, mediaType: CatalogMediaType | null) =>
+    request<DuplicateCleanupResult>('/api/duplicates/keep-base', {
+      method: 'POST', body: JSON.stringify({ confirmed: true, snapshotId, groupId, baseId, copyCount, offset, mediaType }),
+    }),
+  deleteCleanupFile: (nodeId: string, fileId: string, version: string, context?: { snapshotId: string; groupId: string }) =>
+    request<{ warning: string | null }>('/api/cleanup/delete-file', {
+      method: 'POST', body: JSON.stringify({ confirmed: true, nodeId, fileId, version, ...context }),
+    }),
+  cleanup: (category: CleanupCategory, nodeId: string, minBytes: number, offset: number, limit: number, refresh: boolean, signal: AbortSignal) =>
+    request<CleanupPage>(`/api/cleanup?${new URLSearchParams({
+      category, nodeId, minBytes: String(minBytes), offset: String(offset), limit: String(limit), refresh: String(refresh),
+    })}`, { signal }),
   mediaTags: (refresh: boolean, signal: AbortSignal) =>
     request<MediaTagList>(`/api/media/tags${refresh ? '?refresh=true' : ''}`, { signal }),
   editMediaTag: (method: 'POST' | 'PATCH' | 'DELETE', name: string, newName?: string) =>
     request<MediaTagList>('/api/media/tags', { method, body: JSON.stringify({ name, newName }) }),
+  categoryFiles: (tag: string, offset: number, limit: number, signal: AbortSignal) =>
+    request<CatalogPage>(`/api/catalog?${new URLSearchParams({ tag, offset: String(offset), limit: String(limit) })}`, { signal }),
   catalog: ({ nodeId, mediaType, offset, refresh, signal }: {
     nodeId: string; mediaType: CatalogMediaType | ''; offset: number; refresh: boolean; signal: AbortSignal;
   }) => {
@@ -155,10 +225,10 @@ export const api = {
     if (refresh) params.set('refresh', 'true');
     return request<CatalogPage>(`/api/catalog?${params}`, { signal });
   },
-  searchCatalog: (query: string, nodeId: string, mediaType: 'image' | 'video' | null, signal: AbortSignal) =>
-    request<{ files: CatalogFile[]; hasAnalyzedMedia: boolean }>('/api/catalog/search', {
+  searchCatalog: (query: string, nodeId: string, mediaType: CatalogMediaType | null, match: CatalogMatch | null, signal: AbortSignal) =>
+    request<CatalogSearchResult>('/api/catalog/search', {
       method: 'POST',
-      body: JSON.stringify({ query, nodeId: nodeId || null, mediaType }),
+      body: JSON.stringify({ query, nodeId: nodeId || null, mediaType, match }),
       signal,
     }),
 };

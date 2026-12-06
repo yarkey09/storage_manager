@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -35,7 +36,7 @@ const MEDIA_MIME = {
 };
 
 const repository = await CalculateRepository.open(DATABASE_FILE);
-const service = new CalculateService(repository);
+const service = new CalculateService(repository, { automaticInventory: true });
 
 class HttpError extends Error {
   constructor(message, status = 400, code = 'REQUEST_FAILED', details = null) {
@@ -108,6 +109,58 @@ function decodeId(value, label = '资源 ID') {
 }
 
 async function sendMedia(req, res, media) {
+  if (media.previewImage) {
+    const { type, bytes } = media.previewImage;
+    res.writeHead(200, {
+      'Content-Type': type, 'Content-Length': bytes.length,
+      'Cache-Control': 'private, max-age=60', 'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(req.method === 'HEAD' ? undefined : bytes);
+    return;
+  }
+  if (media.remote || media.remoteSize != null) {
+    const response = media.remote?.response;
+    const mime = MEDIA_MIME[media.extension];
+    const headers = {
+      'Content-Type': mime || 'application/octet-stream',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (!response) {
+      headers['Content-Length'] = media.remoteSize;
+      res.writeHead(200, headers).end();
+      return;
+    }
+    const upstreamType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    const encoding = response.headers.get('content-encoding');
+    const length = response.headers.get('content-length');
+    const contentRange = response.headers.get('content-range');
+    const interval = contentRange?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+    const validInterval = interval && Number(interval[1]) <= Number(interval[2])
+      && Number(interval[2]) < Number(interval[3])
+      && (length == null || Number(length) === Number(interval[2]) - Number(interval[1]) + 1);
+    if (!response.body || ![200, 206].includes(response.status)
+      || (upstreamType && !/^(?:image\/|video\/|application\/octet-stream$|binary\/octet-stream$)/.test(upstreamType))
+      || (response.status === 206 && (!validInterval || (encoding && encoding !== 'identity')))
+      || length === '0') {
+      await response.body?.cancel().catch(() => {});
+      throw new HttpError('百度网盘没有返回可播放的媒体内容', 502, 'BAIDU_PREVIEW_UNAVAILABLE');
+    }
+    if (response.status === 206) {
+      headers['Content-Range'] = contentRange;
+      headers['Accept-Ranges'] = 'bytes';
+    }
+    if ((!encoding || encoding === 'identity') && /^\d+$/.test(length ?? '')) headers['Content-Length'] = length;
+    if (!mime && upstreamType?.startsWith(`${media.type}/`)) headers['Content-Type'] = upstreamType;
+    res.writeHead(response.status, headers);
+    if (req.method === 'HEAD') {
+      await response.body.cancel().catch(() => {});
+      res.end();
+      return;
+    }
+    await pipeline(Readable.fromWeb(response.body), res);
+    return;
+  }
   const info = await stat(media.path);
   const range = req.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
   let start = 0;
@@ -138,7 +191,7 @@ async function sendMedia(req, res, media) {
       || 'application/octet-stream',
     'Content-Length': end - start + 1,
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': media.privatePreview ? 'private, no-store' : 'private, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
   };
   if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${info.size}`;
@@ -180,6 +233,10 @@ async function handleGraph(req, res, url) {
     });
     return;
   }
+  if (req.method === 'GET' && route === '/api/graph/directories') {
+    sendJson(res, 200, { directories: service.directoryTopologies(), analysisRunning: service.hasRunningMediaAnalysis() });
+    return;
+  }
   if (req.method === 'PUT' && route === '/api/graph') {
     sendJson(res, 200, service.replaceGraph(await readJson(req)));
     return;
@@ -206,7 +263,7 @@ async function handleGraph(req, res, url) {
   if (nodeMatch) {
     const nodeId = decodeId(nodeMatch[1], '节点 ID');
     if (req.method === 'GET') {
-      sendJson(res, 200, service.graph.getNode(nodeId));
+      sendJson(res, 200, service.getNode(nodeId));
       return;
     }
     if (req.method === 'PATCH') {
@@ -261,10 +318,15 @@ async function handleNodes(req, res, url) {
     sendJson(res, 201, { ...result, revision: service.graph.revision });
     return;
   }
-  const match = url.pathname.match(/^\/api\/nodes\/([^/]+)\/(config|status|content|thumbnail|database|publish-index|media-analysis|scan)$/);
+  const match = url.pathname.match(/^\/api\/nodes\/([^/]+)\/(config|status|content|content-index|thumbnail|database|publish-index|media-analysis|scan|directories)$/);
   if (!match) throw new HttpError('接口不存在', 404, 'NOT_FOUND');
   const nodeId = decodeId(match[1], '节点 ID');
   const operation = match[2];
+  if (operation === 'directories' && req.method === 'POST') {
+    service.startDirectoryDiscovery(nodeId);
+    sendJson(res, 202, { directories: service.directoryTopologies() });
+    return;
+  }
   if (operation === 'config' && req.method === 'GET') {
     const config = service.getNodeConfig(nodeId);
     sendJson(res, 200, {
@@ -282,8 +344,31 @@ async function handleNodes(req, res, url) {
     sendJson(res, 200, await service.nodeStatus(nodeId));
     return;
   }
+  if (operation === 'content' && ['GET', 'POST'].includes(req.method) && url.searchParams.has('start')) {
+    const start = Number(url.searchParams.get('start'));
+    const limit = Number(url.searchParams.get('limit') ?? 80);
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new HttpError('目录分页参数无效', 400, 'INVALID_PAGE');
+    }
+    sendJson(res, 200, await service.listNodeContentPage(nodeId, url.searchParams.get('path'), {
+      start, limit, saveInventory: req.method === 'POST', cachedOnly: url.searchParams.get('cached') === '1',
+    }));
+    return;
+  }
+  if (operation === 'content-index' && req.method === 'POST') {
+    const { paths } = await readJson(req) || {};
+    if (!Array.isArray(paths) || paths.length > 100 || paths.some((path) => typeof path !== 'string' || path.length > 4096)) {
+      throw new HttpError('文件列表无效', 400, 'INVALID_PATHS');
+    }
+    sendJson(res, 200, await service.getNodeContentIndex(nodeId, paths));
+    return;
+  }
   if (operation === 'content' && req.method === 'GET') {
     sendJson(res, 200, await service.listNodeContent(nodeId, url.searchParams.get('path')));
+    return;
+  }
+  if (operation === 'content' && req.method === 'POST') {
+    sendJson(res, 200, await service.listNodeContent(nodeId, url.searchParams.get('path'), { saveInventory: true }));
     return;
   }
   if (operation === 'thumbnail' && req.method === 'GET') {
@@ -305,11 +390,11 @@ async function handleNodes(req, res, url) {
     return;
   }
   if (operation === 'database' && req.method === 'PUT') {
-    sendJson(res, 200, await service.updateNodeDatabase(nodeId));
+    sendJson(res, 200, await service.updateNodeDatabase(nodeId, url.searchParams.get('compact') === '1'));
     return;
   }
   if (operation === 'publish-index' && req.method === 'POST') {
-    sendJson(res, 200, await service.publishNodeIndex(nodeId));
+    sendJson(res, 200, await service.publishNodeIndex(nodeId, url.searchParams.get('compact') === '1'));
     return;
   }
   if (operation === 'media-analysis' && req.method === 'GET') {
@@ -321,9 +406,13 @@ async function handleNodes(req, res, url) {
   }
   if (operation === 'media-analysis' && req.method === 'POST') {
     const options = await readJson(req);
+    if (options?.downloadPhotosOriginal === true && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
     sendJson(res, 202, { analysis: await service.startMediaAnalysis(nodeId, {
       mediaType: options?.mediaType,
       retry: options?.retry === true,
+      downloadPhotosOriginal: options?.downloadPhotosOriginal === true,
     }) });
     return;
   }
@@ -380,6 +469,11 @@ async function handleBaidu(req, res, url) {
     sendJson(res, 200, service.getBaiduConnection(connectionId));
     return;
   }
+  if (!match[2] && req.method === 'PATCH') {
+    const { appName } = await readJson(req) || {};
+    sendJson(res, 200, service.setBaiduConnectionAppName(connectionId, appName));
+    return;
+  }
   if (!match[2] && req.method === 'DELETE') {
     service.deleteBaiduConnection(connectionId);
     sendJson(res, 200, { deleted: true, id: connectionId });
@@ -389,6 +483,38 @@ async function handleBaidu(req, res, url) {
 }
 
 async function handleDomain(req, res, url) {
+  if (url.pathname === '/api/background-tasks' && req.method === 'GET') {
+    sendJson(res, 200, service.listBackgroundTasks());
+    return;
+  }
+  if (url.pathname === '/api/cleanup' && req.method === 'GET') {
+    const category = url.searchParams.get('category');
+    const minBytes = Number(url.searchParams.get('minBytes') ?? 1024 ** 3);
+    if (!['quality', 'screenshots', 'large'].includes(category) || !Number.isSafeInteger(minBytes) || minBytes < 1) {
+      throw new HttpError('清理类型或大小门槛无效', 400, 'INVALID_CLEANUP_FILTER');
+    }
+    sendJson(res, 200, await service.browseCleanup({
+      category, minBytes, nodeId: url.searchParams.get('nodeId'),
+      limit: Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get('limit')) || 40))),
+      offset: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0))),
+      refresh: url.searchParams.get('refresh') === 'true',
+    }));
+    return;
+  }
+  if (url.pathname === '/api/cleanup/delete-file' && req.method === 'POST') {
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    const input = await readJson(req);
+    if (input?.confirmed !== true || typeof input.nodeId !== 'string' || !input.nodeId
+      || !['fileId', 'version'].every((key) => typeof input[key] === 'string' && /^[a-f0-9]{64}$/.test(input[key]))
+      || ((input.snapshotId != null || input.groupId != null)
+        && !['snapshotId', 'groupId'].every((key) => typeof input[key] === 'string' && input[key]))) {
+      throw new HttpError('请确认本次要删除的文件', 400, 'INVALID_CLEANUP_CONFIRMATION');
+    }
+    sendJson(res, 200, await service.deleteCleanupFile(input));
+    return;
+  }
   if (url.pathname === '/api/media/tags') {
     if (req.method === 'GET') {
       sendJson(res, 200, await service.listMediaTags(url.searchParams.get('refresh') === 'true'));
@@ -411,6 +537,7 @@ async function handleDomain(req, res, url) {
     sendJson(res, 200, await service.browseCatalog({
       nodeId: url.searchParams.get('nodeId'),
       mediaType,
+      tag: url.searchParams.get('tag'),
       limit: Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get('limit')) || 40))),
       offset: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0))),
       refresh: url.searchParams.get('refresh') === 'true',
@@ -418,12 +545,15 @@ async function handleDomain(req, res, url) {
     return;
   }
   if (url.pathname === '/api/catalog/search' && req.method === 'POST') {
-    const { query, nodeId = null, mediaType = null } = await readJson(req) || {};
+    const { query, nodeId = null, mediaType = null, match = null } = await readJson(req) || {};
     if (typeof query !== 'string' || !query.trim() || query.length > 120 || query.includes('\0')
-      || (nodeId !== null && typeof nodeId !== 'string') || ![null, 'image', 'video'].includes(mediaType)) {
+      || (nodeId !== null && typeof nodeId !== 'string') || ![null, 'image', 'video', 'other'].includes(mediaType)) {
       throw new HttpError('请输入 1–120 字的查询，并选择有效的文件类型', 400, 'INVALID_CATALOG_QUERY');
     }
-    sendJson(res, 200, await service.searchCatalog({ query: query.trim(), nodeId, mediaType, limit: 60 }));
+    if (![null, 'filename', 'path', 'tag', 'visual'].includes(match)) {
+      throw new HttpError('搜索匹配方式无效', 400, 'INVALID_CATALOG_MATCH');
+    }
+    sendJson(res, 200, await service.searchCatalog({ query: query.trim(), nodeId, mediaType, match, limit: 60 }));
     return;
   }
   const catalogThumbnail = url.pathname.match(/^\/api\/catalog\/files\/([^/]+)\/thumbnail$/);
@@ -451,6 +581,17 @@ async function handleDomain(req, res, url) {
     }
     return;
   }
+  if (req.method === 'GET' && url.pathname === '/api/system/volumes') {
+    sendJson(res, 200, await service.listMountedVolumes());
+    return;
+  }
+  if (url.pathname === '/api/system/photos' && (req.method === 'GET' || req.method === 'POST')) {
+    if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    sendJson(res, 200, await service.systemPhotosStatus(req.method === 'POST'));
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/files') {
     sendJson(res, 200, {
       files: service.listFiles({
@@ -461,12 +602,47 @@ async function handleDomain(req, res, url) {
     });
     return;
   }
-  if (req.method === 'GET' && url.pathname === '/api/duplicates') {
-    sendJson(res, 200, { groups: service.listDuplicates() });
+  if (req.method === 'GET' && url.pathname === '/api/duplicates/pages') {
+    const snapshot = url.searchParams.get('snapshot');
+    const mediaType = url.searchParams.get('mediaType');
+    if (![null, 'image', 'video', 'other'].includes(mediaType)) throw new HttpError('文件类型无效', 400, 'INVALID_DUPLICATE_FILTER');
+    const offset = Number(url.searchParams.get('offset') ?? 0);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new HttpError('页码无效', 400, 'INVALID_OFFSET');
+    const group = url.searchParams.get('group');
+    const result = group ? service.duplicateGroupPage(snapshot, group, offset)
+      : service.duplicateResultsPage(snapshot, offset, url.searchParams.get('nodeId') || null, mediaType);
+    if (!result && (snapshot || group)) throw new HttpError('当前结果已更新，请重新打开页面读取', 409, 'DUPLICATE_RESULTS_EXPIRED');
+    sendJson(res, 200, result);
     return;
   }
-  if (req.method === 'POST' && url.pathname === '/api/duplicates/refresh') {
-    sendJson(res, 200, { groups: service.refreshDuplicates() });
+  if (req.method === 'GET' && url.pathname === '/api/duplicates/nodes') {
+    sendJson(res, 200, { nodes: await service.duplicateNodes() });
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/duplicates/progress') {
+    sendJson(res, 200, { task: service.duplicateProgress() });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/duplicates/pages/refresh') {
+    const nodeId = url.searchParams.get('nodeId') || null;
+    const mediaType = url.searchParams.get('mediaType');
+    if (![null, 'image', 'video', 'other'].includes(mediaType)) throw new HttpError('文件类型无效', 400, 'INVALID_DUPLICATE_FILTER');
+    await service.refreshDuplicates(nodeId);
+    sendJson(res, 200, service.duplicateResultsPage(null, 0, nodeId, mediaType));
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/duplicates/keep-base') {
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    const input = await readJson(req);
+    if (input?.confirmed !== true || !['snapshotId', 'groupId', 'baseId'].every((key) => typeof input[key] === 'string')
+      || ![null, 'image', 'video', 'other'].includes(input.mediaType ?? null)
+      || !Number.isSafeInteger(input.copyCount) || input.copyCount < 1
+      || !Number.isSafeInteger(input.offset) || input.offset < 0 || input.offset % 12 !== 0) {
+      throw new HttpError('请确认本次要保留的基准文件和要删除的副本数量', 400, 'INVALID_DUPLICATE_CONFIRMATION');
+    }
+    sendJson(res, 200, await service.keepDuplicateBase(input));
     return;
   }
   if (url.pathname === '/api/sync-tasks') {
@@ -482,7 +658,7 @@ async function handleDomain(req, res, url) {
   const taskMatch = url.pathname.match(/^\/api\/sync-tasks\/([^/]+)$/);
   if (taskMatch && req.method === 'PATCH') {
     const task = service.updateSyncTask(decodeId(taskMatch[1]), await readJson(req));
-    if (!task) throw new HttpError('同步任务不存在', 404, 'SYNC_TASK_NOT_FOUND');
+    if (!task) throw new HttpError('传输任务不存在', 404, 'SYNC_TASK_NOT_FOUND');
     sendJson(res, 200, task);
     return;
   }
@@ -491,9 +667,27 @@ async function handleDomain(req, res, url) {
     return;
   }
   const mediaContentMatch = url.pathname.match(/^\/api\/media\/files\/([^/]+)\/content$/);
-  if (mediaContentMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+  if (mediaContentMatch && (req.method === 'GET' || req.method === 'HEAD' || req.method === 'POST')) {
     const fileId = decodeId(mediaContentMatch[1], '媒体文件 ID');
-    await sendMedia(req, res, await service.prepareMediaContent(fileId));
+    if (req.method === 'POST') {
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+        throw new HttpError('请求须使用 JSON', 415, 'UNSUPPORTED_MEDIA_TYPE');
+      }
+      const input = await readJson(req);
+      if (input?.downloadPhotosOriginal !== true) throw new HttpError('请确认是否从 iCloud 下载', 400);
+      await service.prepareMediaContent(fileId, { downloadPhotosOriginal: true });
+      sendJson(res, 200, { ready: true });
+    } else {
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      const range = req.headers.range;
+      if (range && !/^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/.test(range)) {
+        throw new HttpError('请求的媒体范围无效', 416, 'INVALID_MEDIA_RANGE');
+      }
+      await sendMedia(req, res, await service.prepareMediaContent(fileId, {
+        range, signal: controller.signal, head: req.method === 'HEAD',
+      }));
+    }
     return;
   }
   if (url.pathname === '/api/media/search' && req.method === 'POST') {
@@ -516,7 +710,7 @@ const server = http.createServer(async (req, res) => {
         state: 'ready',
         database: DATABASE_FILE,
         graphRevision: service.graph.revision,
-        responsibilities: ['node-management', 'file-inventory', 'sync-tasks', 'duplicates', 'media-search', 'media-tags'],
+        responsibilities: ['node-management', 'file-inventory', 'background-tasks', 'storage-cleanup', 'duplicates', 'media-search', 'media-tags'],
       });
       return;
     }
@@ -546,7 +740,11 @@ const server = http.createServer(async (req, res) => {
       res.destroy(error);
       return;
     }
-    const status = error.code === 'CLIP_QUERY_UNAVAILABLE' ? 503 : error instanceof GraphError
+    const status = error.code === 'PHOTOS_UNAUTHORIZED' ? 403
+      : error.code === 'PHOTOS_ASSET_NOT_FOUND' ? 404
+      : error.code?.startsWith('PHOTOS_') || error.code === 'DUPLICATE_CLEANUP_CONFLICT' ? 409
+      : error.code === 'BAIDU_PREVIEW_UNAVAILABLE' ? error.status || 502
+      : error.code === 'CLIP_QUERY_UNAVAILABLE' ? 503 : error instanceof GraphError
       ? graphErrorStatus(error)
       : error instanceof HttpError
         ? error.status
@@ -567,9 +765,11 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`Cubby calculate service: http://${HOST}:${PORT}/`);
   console.log(`State database: ${DATABASE_FILE}`);
+  service.startAutomaticInventory();
 });
 
 function shutdown() {
+  service.stopDirectoryDiscoveries();
   server.close(() => {
     repository.close();
     process.exit(0);

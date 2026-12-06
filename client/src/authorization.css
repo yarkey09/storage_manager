@@ -1,0 +1,38 @@
+.authorization-workspace { display: grid; align-content: start; gap: var(--section-gap); }
+.authorization-section > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; }
+.authorization-heading { display: flex; align-items: center; gap: 10px; }
+.authorization-heading img, .authorization-disk-icon { flex: none; width: 36px; height: 36px; object-fit: contain; }
+.authorization-disk-icon { display: grid; place-items: center; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.authorization-heading h2 { margin: 0 0 3px; font-size: 16px; }
+.authorization-heading div > span, .authorization-nodes > span, .authorization-item code { color: var(--muted); font-size: 12px; }
+.authorization-error { margin: 0; overflow-wrap: anywhere; color: var(--error-ink); font-size: 13px; }
+.authorization-list, .authorization-paths { list-style: none; margin: 0; padding: 0; }
+.authorization-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 18px; }
+.authorization-item { display: grid; min-width: 0; gap: 7px; }
+.authorization-item-title, .authorization-nodes, .authorization-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.authorization-item-title { font-size: 14px; overflow-wrap: anywhere; }
+.authorization-app-meta, .authorization-app-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.authorization-app-meta, .authorization-app-editor label { color: var(--muted); font-size: 12px; }
+.authorization-app-editor { align-items: end; }
+.authorization-app-editor label { display: grid; gap: 4px; min-width: 0; }
+.authorization-name-link { border: 0; padding: 0; background: transparent; color: #456113; font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.authorization-paths { display: grid; gap: 4px; }
+.authorization-paths code, .authorization-item code { overflow-wrap: anywhere; }
+.authorization-nodes button, .authorization-launch { border: 0; padding: 0; background: transparent; color: #456113; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.authorization-launch { display: inline-flex; align-items: center; gap: 4px; justify-self: start; }
+.authorization-actions { justify-content: flex-end; }
+.authorization-remove:not(:disabled):hover { color: #9d382a; }
+.authorization-form { display: grid; gap: 10px; }
+.authorization-credentials { display: flex; flex-wrap: wrap; gap: 8px; }
+.authorization-credentials label { display: grid; flex: 1 1 120px; gap: 4px; font-size: 12px; }
+.authorization-credentials input { min-height: 36px; width: 100%; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); }
+.authorization-dialog { max-width: min(420px, calc(100% - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--ink); background: var(--surface); }
+.authorization-dialog::backdrop { background: #191c186b; }
+.authorization-dialog h3 { margin: 0; font-size: 16px; }
+.authorization-dialog p { font-size: 13px; line-height: 1.6; }
+.authorization-dialog .authorization-actions { margin-top: 14px; }
+@media (max-width: 680px) {
+  .authorization-section > header, .authorization-list > li { flex-wrap: wrap; padding-inline: 12px; }
+  .authorization-actions { justify-content: flex-start; }
+  .authorization-dialog .authorization-actions { justify-content: flex-end; }
+}

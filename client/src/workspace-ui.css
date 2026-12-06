@@ -1,0 +1,181 @@
+:root {
+  --gutter: clamp(18px, 2.3vw, 32px);
+  --section-gap: 20px;
+  --control: 36px;
+  --panel-radius: 10px;
+  --focus: #63831b;
+  --selected: #eaf2d7;
+  --selected-line: #b6ca85;
+  --selected-ink: #344715;
+  --error-ink: #963a2c;
+}
+
+.ui-workspace {
+  min-width: 0;
+  min-height: 100%;
+  padding: var(--section-gap) var(--gutter) 28px;
+}
+
+.ui-surface, .ui-table-surface {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+}
+
+.ui-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-width: 0;
+  min-height: var(--control);
+  margin-bottom: 12px;
+}
+
+.ui-toolbar h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.ui-meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-options {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.ui-options button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ui-options button:hover { background: var(--surface); color: var(--ink); }
+.ui-options button[aria-pressed="true"] {
+  border-color: var(--selected-line);
+  background: var(--selected);
+  color: var(--selected-ink);
+}
+
+.ui-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: var(--control);
+  padding: 4px 8px 4px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+}
+.ui-search:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.ui-search > svg { flex: none; }
+.ui-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+}
+.ui-search input:focus { outline: none; }
+
+.ui-table-surface { overflow: auto; }
+.ui-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+.ui-table th {
+  padding: 10px 12px;
+  color: var(--muted);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 650;
+}
+.ui-table td {
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+}
+.ui-table tbody tr:hover { background: var(--canvas); }
+.ui-table time { font-variant-numeric: tabular-nums; }
+
+.ui-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+.ui-pagination .icon-button { background: var(--surface); border-color: var(--line); }
+
+.ui-state {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 192px;
+  padding: 24px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+  color: var(--muted);
+  text-align: center;
+  font-size: 13px;
+}
+.ui-state-copy { display: grid; gap: 4px; max-width: 48ch; overflow-wrap: anywhere; }
+.ui-state-copy strong { color: var(--ink); font-size: 14px; }
+.ui-state[data-kind="error"] > svg, .ui-state[data-kind="error"] strong { color: var(--error-ink); }
+.ui-state--inline {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  justify-items: start;
+  min-height: 0;
+  padding: 12px 16px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+.ui-state--inline > svg { width: 16px; height: 16px; }
+.ui-state--inline .ui-state-copy { max-width: none; }
+.ui-state--inline strong { color: inherit; font-size: 13px; font-weight: 500; }
+.ui-state--fill { height: 100%; border: 0; border-radius: 0; background: transparent; }
+
+@media (max-width: 760px) {
+  :root { --gutter: 14px; --section-gap: 14px; }
+  .ui-toolbar { gap: 8px 12px; }
+}

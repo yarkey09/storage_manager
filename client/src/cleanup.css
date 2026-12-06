@@ -1,0 +1,39 @@
+.cleanup-workspace > .ui-toolbar { margin-bottom: var(--section-gap); }
+.duplicate-check-progress { width: min(240px, 100%); accent-color: var(--accent); }
+.cleanup-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.cleanup-summary { display: grid; gap: 4px; }
+.cleanup-summary strong { font-size: 15px; }
+.cleanup-summary span { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.cleanup-filters select { max-width: min(220px, 66vw); }
+.cleanup-table th:first-child { width: 42%; }
+.cleanup-table th:nth-child(2) { width: 26%; }
+.cleanup-table th:nth-child(3) { width: auto; }
+.ui-table.cleanup-table .cleanup-file-action { width: 76px; text-align: right; white-space: nowrap; }
+.cleanup-table td:nth-last-child(2) { font-variant-numeric: tabular-nums; }
+.cleanup-delete-control { display: inline-flex; flex: none; }
+.cleanup-delete-button.ghost-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 54px;
+  min-height: 28px;
+  padding: 3px 6px;
+  color: var(--error-ink);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.cleanup-delete-button.ghost-button:not(:disabled):hover { background: #f8e9e5; }
+.cleanup-delete-button:disabled { color: var(--muted); pointer-events: none; }
+@media (max-width: 640px) {
+  .cleanup-table td, .cleanup-table th { overflow-wrap: anywhere; }
+  .ui-table.cleanup-table .cleanup-file-action { width: 64px; }
+}
+@media (max-width: 440px) {
+  .cleanup-tabs button svg { display: none; }
+}

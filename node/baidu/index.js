@@ -83,10 +83,10 @@ export class BaiduNode extends IoNode {
     }
   }
 
-  async stat(path) {
+  async stat(path, options) {
     this.assertCapability('stat');
     try {
-      return normalizeEntry(await this.provider.stat(path));
+      return normalizeEntry(await this.provider.stat(path, options));
     } catch (error) {
       throw this.#mapError(error, 'stat');
     }
@@ -135,6 +135,15 @@ export class BaiduNode extends IoNode {
     } catch (error) {
       if (error instanceof IoNodeError) throw error;
       throw this.#mapError(error, 'exportFile');
+    }
+  }
+
+  async openMedia(path, fsId, options = {}) {
+    try {
+      const id = fsId ?? (await this.provider.stat(path, { signal: options.signal })).fs_id;
+      return await this.provider.openMedia(id, { ...options, expectedPath: path });
+    } catch (error) {
+      throw this.#mapError(error, 'preview');
     }
   }
 
