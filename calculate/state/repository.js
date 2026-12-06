@@ -401,10 +401,10 @@ export class CalculateRepository {
       .get(formerId)?.node_id ?? formerId;
   }
 
-  initializeNodeIndex(node, formerIds = [], { importBaiduFileId, baiduRootPath } = {}) {
+  initializeNodeIndex(node, formerIds = [], { importBaiduFileId, baiduRootPath, forgetPreviousNodeId = false } = {}) {
     const storedNodeId = this.getStateMeta('node_id');
     const previousId = storedNodeId && storedNodeId !== node.id ? storedNodeId : null;
-    const portable = previousId && !formerIds.includes(previousId) && importBaiduFileId;
+    const portable = previousId && (forgetPreviousNodeId || !formerIds.includes(previousId)) && importBaiduFileId;
     if (previousId && !formerIds.includes(previousId) && !portable) {
       const error = new Error(`节点数据库属于其他节点：${storedNodeId}`);
       error.code = 'NODE_DATABASE_IDENTITY_MISMATCH';
@@ -417,7 +417,7 @@ export class CalculateRepository {
       nodes: [node],
       edges: [],
     }, {
-      renamedNode: previousId ? { previousId, nextId: node.id } : null,
+      renamedNode: previousId ? { previousId, nextId: node.id, forgetPreviousNodeId } : null,
       indexNodeId: node.id,
       rekeyIndexFiles: portable || null,
     });
@@ -593,12 +593,11 @@ export class CalculateRepository {
         );
       }
       if (renamedNode) {
-        const { previousId, nextId } = renamedNode;
+        const { previousId, nextId, forgetPreviousNodeId } = renamedNode;
         this.db.prepare('DELETE FROM node_id_history WHERE former_id = ?').run(nextId);
         for (const [table, column] of [
           ['node_configs', 'node_id'],
           ['directory_topologies', 'node_id'],
-          ['node_id_history', 'node_id'],
           ['files', 'node_id'],
           ['node_databases', 'node_id'],
           ['sync_tasks', 'source_node_id'],
@@ -606,7 +605,10 @@ export class CalculateRepository {
         ]) {
           this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(nextId, previousId);
         }
-        this.db.prepare('INSERT INTO node_id_history(former_id, node_id) VALUES (?, ?)').run(previousId, nextId);
+        if (!forgetPreviousNodeId) {
+          this.db.prepare('UPDATE node_id_history SET node_id = ? WHERE node_id = ?').run(nextId, previousId);
+          this.db.prepare('INSERT INTO node_id_history(former_id, node_id) VALUES (?, ?)').run(previousId, nextId);
+        }
       }
       if (rekeyIndexFiles) {
         this.db.exec('PRAGMA defer_foreign_keys = ON');

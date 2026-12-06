@@ -92,14 +92,26 @@ def extract_frames(
         "-y",
         "-i",
         str(video_path),
+        "-map",
+        "0:v:0",
         "-vf",
         f"fps=1/{interval:.4f},scale=640:-2",
+        "-pix_fmt",
+        "yuvj420p",
         "-q:v",
         "2",
         str(output_dir / "frame-%04d.jpg"),
     ]
     subprocess.run(command, check=True, capture_output=True)
     files = sorted(output_dir.glob("frame-*.jpg"))
+    if not files:
+        # The fps filter can round a clip shorter than half the sample interval down to zero frames.
+        # Use its first decoded frame at t=0 rather than treating a valid short clip as unreadable.
+        fallback = command.copy()
+        fallback[fallback.index("-vf") + 1] = "scale=640:-2"
+        fallback[-1:-1] = ["-frames:v", "1"]
+        subprocess.run(fallback, check=True, capture_output=True)
+        files = sorted(output_dir.glob("frame-*.jpg"))
     if not files:
         raise RuntimeError(f"未能从视频抽取画面：{video_path}")
     files = files[:max_frames]

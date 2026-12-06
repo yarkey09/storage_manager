@@ -1783,6 +1783,97 @@ test('Baidu inventory uploads only ready directories and restores the completed 
   });
 });
 
+test('Baidu child reopens a former standalone node cache and keeps its saved analysis when saving inventory', async () => {
+  await withService(async ({ root, repository }) => {
+    const connectionId = 'album-auth';
+    const directory = '/photos/album';
+    const photo = `${directory}/photo.jpg`;
+    const hash = (owner, path) => createHash('sha256').update(`${owner}\0${path}`).digest('hex');
+    const oldId = `baidu-${hash(connectionId, directory)}`;
+    const directoryId = `directory-${hash(connectionId, directory)}`;
+    const cacheRoot = join(root, 'index-cache');
+    const cache = join(cacheRoot, `${oldId}.sqlite`);
+    let includeNewFile = false;
+    const service = new CalculateService(repository, {
+      nodeIndexCacheRoot: cacheRoot,
+      clipAnalyzer: () => assert.fail('saved analysis must be reused'),
+      baiduProviderFactory: ({ rootPath }) => ({
+        status: async () => ({ state: 'authorized', root: rootPath }),
+        list: async (path) => ({
+          dir: path, root: rootPath, hasMore: false,
+          list: [
+            { path: photo, server_filename: 'photo.jpg', isdir: 0, size: 10, md5: 'provider-md5' },
+            ...(includeNewFile ? [{ path: `${directory}/notes.txt`, server_filename: 'notes.txt', isdir: 0 }] : []),
+          ],
+        }),
+        stat: async () => assert.fail('pending local cache must not be replaced by a cloud snapshot'),
+        upload: async () => assert.fail('saving inventory must not upload'),
+      }),
+    });
+    repository.createBaiduConnection({
+      id: connectionId, name: 'Photos', config: { token: { access_token: 'test', authorized_paths: ['/photos'] } },
+    });
+    service.mutateGraph((graph) => graph.addNode({ id: 'cloud', type: 'baidu', name: 'Photos' }));
+    service.setNodeConfig('cloud', { connectionId, rootPath: '/photos' });
+    const seed = async (owner, storedRoot, path) => {
+      const index = await CalculateRepository.open(cache);
+      try {
+        index.initializeNodeIndex({ id: owner, type: 'baidu', name: 'Album', role: 'both', enabled: true, metadata: {} },
+          [], { baiduRootPath: storedRoot });
+        const id = hash(owner, path);
+        index.upsertFiles(owner, [{
+          id, path, name: 'photo.jpg', kind: 'file', size: 10, md5: 'provider-md5', mediaType: 'image',
+        }], 'old-scan', { catalogScope: 'direct' });
+        index.upsertMedia({ fileId: id, type: 'image', modelId: 'test-clip', frames: [{ vector: [1, 0] }],
+          tags: [{ name: '照片标签', score: 0.9 }] });
+      } finally {
+        index.close();
+      }
+    };
+    const browse = (saveInventory) => service.listNodeContentPage('cloud', directory, {
+      start: 0, limit: 20, saveInventory,
+    });
+    try {
+      assert.equal((await browse(false)).inventoryNodeId, directoryId);
+      for (const [owner, storedRoot, path] of [
+        ['unrelated-node', directory, photo],
+        [oldId, '/elsewhere', photo],
+        [oldId, directory, '/photos/album-other/photo.jpg'],
+      ]) {
+        await seed(owner, storedRoot, path);
+        await assert.rejects(service.loadNodeDatabase(directoryId), { code: 'NODE_DATABASE_IDENTITY_MISMATCH' });
+        assert.equal(CalculateRepository.readStoredNodeId(cache), owner);
+        await rm(cache);
+      }
+      await seed(oldId, directory, photo);
+      repository.setStateMeta(`cloud-index:${cache}`, 'error');
+      const restored = await service.loadNodeDatabase(directoryId);
+      assert.equal(restored.scanId, 'old-scan');
+      assert.equal(restored.files[0].id, hash(directoryId, photo));
+      assert.equal(restored.files[0].md5, 'provider-md5');
+      assert.equal(restored.files[0].index.clipVectors, 1);
+      assert.ok(restored.files[0].index.tags.some(({ name }) => name === '照片标签'));
+      assert.equal(CalculateRepository.readStoredNodeId(cache), directoryId);
+      assert.deepEqual(service.nodeIndexes.get(directoryId).repository.getFormerNodeIds(directoryId), []);
+      includeNewFile = true;
+      const { inventoryTaskId } = await browse(true);
+      let task;
+      for (let i = 0; i < 100; i++) {
+        task = service.listBackgroundTasks().tasks.find(({ id }) => id === inventoryTaskId);
+        if (['completed', 'failed'].includes(task?.state)) break;
+        await delay(10);
+      }
+      assert.equal(task?.state, 'completed', task?.error);
+      const saved = await service.getNodeContentIndex(directoryId, [photo]);
+      assert.notEqual(saved.scanId, restored.scanId);
+      assert.equal(saved.summary.files, 2);
+      assert.deepEqual(saved.files[0].index, restored.files[0].index);
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
 test('Baidu directory discovery follows all root pages and retains a known branch on a partial refresh', async () => {
   await withService(async ({ repository }) => {
     const directory = (name, parent = '/photos') => ({

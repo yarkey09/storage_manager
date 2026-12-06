@@ -221,6 +221,8 @@ type CardTaskStatus = {
   more?: number;
 };
 
+const isInventoryTask = (task: BackgroundTask) => task.type === 'inventory' || task.type === 'cloud_inventory';
+
 function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof inventoryActivity>, {
   enabled, known, media, inventoryName,
 }: { enabled: boolean; known: boolean; media: ReturnType<typeof nodeMediaState>; inventoryName: string }): CardTaskStatus {
@@ -230,14 +232,15 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
   for (const task of tasks) {
     if (task.state === 'completed' || task.state === 'draft' || task.state === 'cancelled') continue;
     const name = task.mediaType === 'image' ? '分析图片（CLIP 与标签）'
-      : task.mediaType === 'video' ? '分析视频（CLIP 与标签）' : taskTitles[task.type];
+      : task.mediaType === 'video' ? '分析视频（CLIP 与标签）'
+        : isInventoryTask(task) ? inventoryName : taskTitles[task.type];
     outstanding.push({
       tone: task.state === 'interrupted' ? 'partial' : task.state,
       text: `${name} · ${labels[task.state]}`,
       detail: [task.error || task.phase, task.current].filter(Boolean).join(' · '),
     });
   }
-  const inventoryTracked = tasks.some((task) => (task.type === 'inventory' || task.type === 'cloud_inventory')
+  const inventoryTracked = tasks.some((task) => isInventoryTask(task)
     && (task.state === 'running' || task.state === 'pending'));
   if (!inventoryTracked && inventory.tone) {
     const suffix = inventory.tone === 'running' ? '执行中' : inventory.tone === 'pending' ? '等待中' : '失败';
@@ -823,7 +826,7 @@ function App() {
     Boolean(listingStats[selectedNode?.id ?? selectedDirectory?.entry.id ?? '']));
   const selectedPublish = backgroundTasks?.find((task) => task.type === 'publish'
     && task.nodeId === (selectedNode?.id ?? selectedDirectoryId));
-  const inventoryTaskVersion = backgroundTasks?.filter((task) => task.type === 'inventory' && task.state === 'completed')
+  const inventoryTaskVersion = backgroundTasks?.filter((task) => isInventoryTask(task) && task.state === 'completed')
     .slice(0, 1).map((task) => task.id).join('') ?? '';
   useEffect(() => {
     if (inventoryTaskVersion) setDirectoryRefresh((value) => value + 1);
@@ -938,7 +941,8 @@ function App() {
       if (task.state === 'draft' || task.state === 'cancelled') continue;
       for (const id of new Set([task.nodeId, task.targetNodeId])) {
         if (!id) continue;
-        const key = task.type === 'transfer' ? task.id : `${task.type}:${task.mediaType ?? ''}`;
+        // Automatic cloud inventory and saving a browsed listing both update the same directory inventory.
+        const key = task.type === 'transfer' ? task.id : isInventoryTask(task) ? 'inventory' : `${task.type}:${task.mediaType ?? ''}`;
         const seen = categories.get(id) ?? new Set<string>();
         const rows = result.get(id) ?? [];
         if (!seen.has(key) || task.state === 'running' || task.state === 'pending') rows.push(task);
@@ -2093,7 +2097,9 @@ function NodeInspector({
     void loadFilePanel();
     return () => { panelRequest.current++; };
   }, [loadFilePanel]);
-  const pageTask = backgroundTasks?.find(({ id }) => id === content?.inventoryTaskId);
+  const savedPageTask = backgroundTasks?.find(({ id }) => id === content?.inventoryTaskId);
+  const pageTask = savedPageTask ? backgroundTasks?.find((task) => isInventoryTask(task)
+    && task.nodeId === savedPageTask.nodeId && task.state !== 'cancelled' && task.state !== 'draft') ?? savedPageTask : undefined;
   const taskFinished = pageTask?.state === 'completed' ? pageTask.id : undefined;
   const [indexRefresh, setIndexRefresh] = useState(0);
   const refreshPageIndex = () => setIndexRefresh((value) => value + 1);

@@ -432,10 +432,19 @@ export class CalculateService {
     index.initializeNodeIndex(node, this.repository.getFormerNodeIds(node.id), options);
   }
 
-  async #openInitializedIndex(file, definition, options) {
+  async #openInitializedIndex(file, definition, { baiduRootPath, alternateBaiduId } = {}) {
     const index = await CalculateRepository.open(file);
     try {
-      this.#initializeNodeIndex(index, definition, options);
+      const storedId = alternateBaiduId && index.getStateMeta('node_id');
+      let importBaiduFileId;
+      if (storedId && storedId === alternateBaiduId) {
+        // A Baidu directory keeps the same cache when bound as a node or shown as a child.
+        this.#assertBaiduIndexLocation(index, storedId, baiduRootPath);
+        importBaiduFileId = (path) => fileId(definition.id, path);
+      }
+      this.#initializeNodeIndex(index, definition, {
+        baiduRootPath, importBaiduFileId, forgetPreviousNodeId: Boolean(importBaiduFileId),
+      });
       return index;
     } catch (error) {
       index.close();
@@ -443,7 +452,22 @@ export class CalculateService {
     }
   }
 
-  async #restoreBaiduIndex(node, remotePath, file, definition, root) {
+  #assertBaiduIndexLocation(index, storedId, root) {
+    const storedRoot = index.getStateMeta('baidu_root_path');
+    const prefix = root === '/' ? root : `${root}/`;
+    if (index.getStateMeta('database_role') !== 'node-index'
+      || index.getStateMeta('node_type') !== 'baidu'
+      || (storedRoot && storedRoot !== root)
+      || index.listFiles({}).some(({ nodeId, path }) => (
+        nodeId !== storedId || path === root || !path.startsWith(prefix) || posix.normalize(path) !== path
+      ))) {
+      throw Object.assign(new Error('节点数据库与当前百度网盘目录不匹配'), {
+        code: 'NODE_DATABASE_IDENTITY_MISMATCH',
+      });
+    }
+  }
+
+  async #restoreBaiduIndex(node, remotePath, file, definition, root, alternateBaiduId) {
     const directory = await mkdtemp(join(this.nodeIndexCacheRoot, 'baidu-import-'));
     const downloaded = join(directory, NODE_INDEX_FILENAME);
     try {
@@ -458,22 +482,16 @@ export class CalculateService {
       const index = await CalculateRepository.open(downloaded);
       try {
         const storedId = index.getStateMeta('node_id');
-        const storedRoot = index.getStateMeta('baidu_root_path');
-        const prefix = root === '/' ? root : `${root}/`;
-        if (index.getStateMeta('database_role') !== 'node-index'
-          || index.getStateMeta('node_type') !== 'baidu'
-          || !storedId || !index.getNodeDatabase(storedId).exists
-          || (storedRoot && storedRoot !== root)
-          || index.listFiles({}).some(({ nodeId, path }) => (
-            nodeId !== storedId || path === root || !path.startsWith(prefix) || posix.normalize(path) !== path
-          ))) {
+        if (!storedId || !index.getNodeDatabase(storedId).exists) {
           const error = new Error('网盘中的节点数据库与当前授权目录不匹配');
           error.code = 'NODE_DATABASE_IDENTITY_MISMATCH';
           throw error;
         }
+        this.#assertBaiduIndexLocation(index, storedId, root);
         this.#initializeNodeIndex(index, definition, {
           importBaiduFileId: (path) => fileId(definition.id, path),
           baiduRootPath: root,
+          forgetPreviousNodeId: storedId === alternateBaiduId,
         });
       } finally {
         index.close();
@@ -555,9 +573,10 @@ export class CalculateService {
       this.nodeIndexes.set(nodeId, { repository: index, file, remotePath: null });
       return index;
     }
-    const cachedBaidu = definition.type === 'baidu' && config.connectionId && config.rootPath
-      ? join(this.nodeIndexCacheRoot, `${baiduNodeId(config.connectionId, config.rootPath)}.sqlite`)
+    const baiduBindingId = definition.type === 'baidu' && config.connectionId && config.rootPath
+      ? baiduNodeId(config.connectionId, config.rootPath)
       : null;
+    const cachedBaidu = baiduBindingId && join(this.nodeIndexCacheRoot, `${baiduBindingId}.sqlite`);
     const hasBaiduCache = Boolean(cachedBaidu && existsSync(cachedBaidu));
     if (existingOnly && definition.type === 'folder'
       && (!config.root || (!existsSync(this.#folderIndexCache(config.root))
@@ -596,18 +615,22 @@ export class CalculateService {
       await mkdir(this.nodeIndexCacheRoot, { recursive: true, mode: 0o700 });
       file = cachedBaidu;
       const root = status.root || config.rootPath;
+      const directoryId = `directory-${fileId(config.connectionId, config.rootPath)}`;
+      const alternateBaiduId = root === config.rootPath && (
+        nodeId === directoryId ? baiduBindingId : nodeId === baiduBindingId ? directoryId : null
+      );
       remotePath = posix.join(root, NODE_INDEX_DIRECTORY, NODE_INDEX_FILENAME);
       if (!useCachedBaidu && (!existsSync(file) || !this.repository.getStateMeta(`cloud-index:${file}`))) {
-        const restore = () => this.#restoreBaiduIndex(this.createIoNode(nodeId), remotePath, file, definition, root);
+        const restore = () => this.#restoreBaiduIndex(this.createIoNode(nodeId), remotePath, file, definition, root, alternateBaiduId);
         const inventoryRoot = this.directoryScopes.get(nodeId)?.rootId ?? nodeId;
         // Restoring a saved snapshot inside an automatic scan is part of that scan.
         const restored = this.directoryRuns.get(inventoryRoot)?.activities
           ? await restore() : await this.#withBackgroundTask('restore', nodeId, '检查并下载网盘数据库', restore);
         if (!restored && existingOnly && !existsSync(file)) return null;
       }
+      index = await this.#openInitializedIndex(file, definition, { baiduRootPath: root, alternateBaiduId });
     }
 
-    index ??= await this.#openInitializedIndex(file, definition, { baiduRootPath: remotePath ? status.root || config.rootPath : null });
     if (!index.getNodeDatabase(nodeId).exists) {
       index.copyNodeIndexFrom(this.repository, nodeId);
     }
