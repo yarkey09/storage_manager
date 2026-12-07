@@ -1528,7 +1528,7 @@ test('automatic local inventory indexes roots and children, including empty dire
   });
 });
 
-test('automatic scheduling limits listings to two and keeps each directory’s phases in order', async () => {
+test('automatic scheduling limits listings to three and keeps each directory’s phases in order', async () => {
   await withService(async ({ root, repository, service: setup }) => {
     for (let n = 0; n < 6; n++) {
       const source = join(root, `scheduled-${n}`);
@@ -1574,14 +1574,14 @@ test('automatic scheduling limits listings to two and keeps each directory’s p
     };
     try {
       service.startAutomaticInventory();
-      await until(() => active().length === 2);
+      await until(() => active().length === 3);
       assert.ok(active().every(({ type }) => type === 'inventory'));
       assert.equal(observations.length, 0);
       release();
       await until(() => repository.listBackgroundTasks().filter(({ type, mediaType, state }) =>
         type === 'media_analysis' && mediaType === 'video' && state === 'completed').length === 6 && !active().length);
       assert.equal(observations.length, 24);
-      assert.ok(observations.every(({ stage, count }) => count <= (stage === 'md5' ? 5 : 3)));
+      assert.ok(observations.every(({ count }) => count <= 3));
       const byDirectory = Map.groupBy(observations, ({ directory }) => directory);
       assert.equal(byDirectory.size, 6);
       for (const phases of byDirectory.values()) {
@@ -1648,10 +1648,10 @@ test('inventory, MD5 and CLIP reach their own limits at the same time', async ()
       await until(() => running('media_analysis') === 3
         && repository.listBackgroundTasks().filter(({ type, state }) => type === 'fingerprint' && state === 'completed').length === 4);
       for (let n = 0; n < 6; n++) await add(`md5-${n}`, 'file.txt');
-      await until(() => running('fingerprint') === 5 && !running('inventory'));
-      for (let n = 0; n < 3; n++) await add(`list-${n}`, 'file.txt');
-      await until(() => running('inventory') === 2 && running('fingerprint') === 5 && running('media_analysis') === 3);
-      assert.equal(repository.listBackgroundTasks(true).length, 10);
+      await until(() => running('fingerprint') === 3 && !running('inventory'));
+      for (let n = 0; n < 4; n++) await add(`list-${n}`, 'file.txt');
+      await until(() => running('inventory') === 3 && running('fingerprint') === 3 && running('media_analysis') === 3);
+      assert.equal(repository.listBackgroundTasks(true).length, 9);
       const waitingId = Array.from({ length: 4 }, (_, i) => `clip-${i}`).find((id) =>
         !repository.listBackgroundTasks(true).some((task) => task.nodeId === id));
       assert.ok(waitingId);
@@ -1661,8 +1661,8 @@ test('inventory, MD5 and CLIP reach their own limits at the same time', async ()
       release();
       assert.equal((await service.waitForMediaAnalysis(waitingId, 'image')).succeeded, 1);
       await until(() => repository.listBackgroundTasks().filter(({ type, state }) =>
-        type === 'inventory' && state === 'completed').length === 13 && !repository.listBackgroundTasks(true).length
-        && service.getNodeDatabase('list-2').indexStats.fingerprintedFiles === 1);
+        type === 'inventory' && state === 'completed').length === 14 && !repository.listBackgroundTasks(true).length
+        && service.getNodeDatabase('list-3').indexStats.fingerprintedFiles === 1);
     } finally {
       service.stopDirectoryDiscoveries();
       release();
@@ -1718,11 +1718,11 @@ test('ready directories reach media analysis while a sibling and another root ar
     const fingerprints = () => repository.listBackgroundTasks().filter(({ type }) => type === 'fingerprint');
     try {
       service.startAutomaticInventory();
-      await until(() => listings.filter(([, path]) => path).length === 1);
+      await until(() => listings.filter(([, path]) => path).length === 2);
       const tasks = repository.listBackgroundTasks(true);
-      assert.equal(tasks.length, 2);
+      assert.equal(tasks.length, 3);
       assert.ok(tasks.every(({ type }) => type === 'inventory'));
-      assert.equal(new Set(tasks.map(({ nodeId }) => nodeId)).size, 2);
+      assert.equal(new Set(tasks.map(({ nodeId }) => nodeId)).size, 3);
       assert.equal(fingerprints().length, 0);
       releaseChildren();
       await until(() => fingerprints().filter(({ state }) => state === 'completed').length === children.length - 1
@@ -1747,7 +1747,7 @@ test('ready directories reach media analysis while a sibling and another root ar
   });
 });
 
-test('automatic cloud inventory stays serial and shares the two listing slots with local folders', async () => {
+test('automatic cloud inventory stays serial and shares the three listing slots with local folders', async () => {
   await withService(async ({ root, repository, service: setup }) => {
     const paths = ['/cloud-a', '/cloud-b', '/cloud-c'];
     repository.createBaiduConnection({
@@ -1774,7 +1774,7 @@ test('automatic cloud inventory stays serial and shares the two listing slots wi
         status: async () => ({ state: 'authorized', root: rootPath }),
         list: async (path) => {
           requests.push(path);
-          assert.equal(active().filter(({ type }) => type === 'inventory').length, 1);
+          assert.equal(active().filter(({ type }) => type === 'inventory').length, 2);
           assert.equal(active().filter(({ type }) => type === 'cloud_inventory').length, 1);
           if (path === paths[0]) await cloudGate;
           if (path === paths[1]) throw new Error('目录暂不可读');
@@ -1792,11 +1792,13 @@ test('automatic cloud inventory stays serial and shares the two listing slots wi
       assert.fail('cloud queue did not reach the expected state');
     };
     try {
-      const folder = await realpath(await mkdir(join(root, 'local'), { recursive: true }));
-      service.mutateGraph((graph) => graph.addNode({ id: 'local', type: 'folder', name: 'Local' }));
-      service.setNodeConfig('local', { root: folder });
+      for (const id of ['local-a', 'local-b']) {
+        const folder = await realpath(await mkdir(join(root, id), { recursive: true }));
+        service.mutateGraph((graph) => graph.addNode({ id, type: 'folder', name: id }));
+        service.setNodeConfig(id, { root: folder });
+      }
       service.startAutomaticInventory();
-      await until(() => active().length === 1);
+      await until(() => active().length === 2);
       for (const path of paths) {
         const id = path.slice(1);
         service.mutateGraph((graph) => graph.addNode({ id, type: 'baidu', name: id }));
@@ -1805,7 +1807,7 @@ test('automatic cloud inventory stays serial and shares the two listing slots wi
       }
       await until(() => requests.length === 1);
       assert.deepEqual(requests, [paths[0]]);
-      assert.equal(active().length, 2);
+      assert.equal(active().length, 3);
       releaseCloud();
       await until(() => repository.listBackgroundTasks().filter(({ type, state }) => type === 'cloud_inventory'
         && ['failed', 'completed'].includes(state)).length === 4);
@@ -1813,7 +1815,7 @@ test('automatic cloud inventory stays serial and shares the two listing slots wi
       assert.equal(service.directoryTopologies()['cloud-a'].entries[0].indexStats.files, 0);
       assert.equal(service.directoryTopologies()['cloud-b'].state, 'error');
       assert.equal(service.directoryTopologies()['cloud-c'].state, 'ready');
-      assert.equal(active().length, 1);
+      assert.equal(active().length, 2);
     } finally {
       const scans = [...service.directoryRuns.values()].map(({ done }) => done);
       releaseCloud();

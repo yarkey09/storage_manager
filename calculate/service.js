@@ -45,7 +45,7 @@ const CATALOG_CLIP_MIN_SCORE = new Map([...CLIP_MODEL_VARIANTS.keys()].map((mode
 const NODE_INDEX_DIRECTORY = '.cubby';
 const NODE_INDEX_FILENAME = 'node.sqlite';
 const CLOUD_INDEX_VERIFY_TIMEOUT_MS = 300_000;
-const TASK_LIMITS = { inventory: 2, fingerprint: 5, media_analysis: 3, publish: 1 };
+const TASK_LIMITS = { inventory: 3, fingerprint: 3, media_analysis: 3, publish: 1 };
 const taskQuota = (type) => type === 'cloud_inventory' ? 'inventory' : type;
 const AUTO_CHECK_MS = 5_000;
 const AUTO_RETRY_MS = 60_000;
