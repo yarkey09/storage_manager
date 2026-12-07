@@ -3006,9 +3006,14 @@ export class CalculateService {
     }
     const excluded = this.#legacyExclusions([...currentIds]);
     const active = sources.filter(({ id }) => currentIds.has(id));
+    // macOS AppleDouble sidecar files (._…) are metadata, not media; keep them out of the catalog.
+    const appleDouble = await this.#indexedAppleDoubleIds(active.filter(({ type }) => type === 'folder')
+      .map(({ id, location, repository }) => ({ id, root: location, repository })));
     const nodePaths = this.#catalogNodePaths(active);
     return active.map((source) => ({
-      ...source, nodePath: nodePaths.get(source.id), excludedIds: excluded.get(source.id) || [],
+      ...source,
+      nodePath: nodePaths.get(source.id),
+      excludedIds: [...(excluded.get(source.id) || []), ...(appleDouble.ids.get(source.id) ?? [])],
     }));
   }
 

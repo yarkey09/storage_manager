@@ -206,6 +206,37 @@ test('cleanup excludes confirmed AppleDouble files from new and cached results b
   });
 });
 
+test('global catalog excludes confirmed AppleDouble sidecars but keeps ordinary dot-underscore files', async () => {
+  await withService(async ({ root, service }) => {
+    const folder = join(root, 'catalog-sidecars');
+    await mkdir(folder);
+    const sidecar = Buffer.alloc(42);
+    sidecar.writeUInt32BE(0x00051607, 0);
+    sidecar.writeUInt32BE(0x00020000, 4);
+    sidecar.writeUInt16BE(1, 24);
+    sidecar.writeUInt32BE(9, 26);
+    sidecar.writeUInt32BE(38, 30);
+    sidecar.writeUInt32BE(4, 34);
+    const sidecars = ['._photo-a.jpg', '._photo-b.jpg'];
+    const ordinary = ['._ordinary-a.jpg', '._ordinary-b.jpg'];
+    await Promise.all([...sidecars.map((name) => writeFile(join(folder, name), sidecar)),
+      ...ordinary.map((name) => writeFile(join(folder, name), Buffer.alloc(sidecar.length, 1)))]);
+    service.mutateGraph((graph) => graph.addNode({ id: 'local', type: 'folder', name: 'local' }));
+    service.setNodeConfig('local', { root: folder });
+    service.clipQueryEncoder = async () => null;
+    try {
+      await service.scanNode('local');
+      const page = await service.browseCatalog({ offset: 0, limit: 20 });
+      assert.equal(page.total, ordinary.length);
+      assert.deepEqual(page.files.map(({ name }) => name).sort(), [...ordinary].sort());
+      const search = await service.searchCatalog({ query: 'photo', mediaType: null, match: 'filename', limit: 20 });
+      assert.deepEqual(search.files, []);
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
 test('cleanup Finder location is resolved from the owning local index and rejects paths outside the folder', async () => {
   await withService(async ({ root, service }) => {
     const folder = join(root, '清理目录');
