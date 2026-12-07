@@ -25,6 +25,7 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CirclePlus,
@@ -45,6 +46,7 @@ import {
   Layers3,
   LoaderCircle,
   ListCollapse,
+  List,
   Menu,
   Minus,
   Network,
@@ -102,7 +104,7 @@ import type {
   SyncTask,
 } from './types';
 
-type ViewId = 'graph' | 'tasks' | 'cleanup' | 'files' | 'tags' | 'authorization';
+type ViewId = 'graph' | 'files' | 'cleanup' | 'tags' | 'tasks' | 'authorization';
 const TASK_FILTERS = [['all', '全部'], ['active', '进行中'], ['completed', '已完成'], ['issues', '有异常'], ['draft', '草稿']] as const;
 type TaskFilter = typeof TASK_FILTERS[number][0];
 
@@ -218,6 +220,7 @@ type StorageNodeData = {
 type CardTaskStatus = {
   tone: 'running' | 'pending' | 'failed' | 'partial' | 'completed' | 'idle';
   text: string;
+  filterLabel?: string;
   detail?: string;
   more?: number;
 };
@@ -240,6 +243,7 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
     outstanding.push({
       tone: task.state === 'interrupted' ? 'partial' : task.state,
       text: `${name} · ${labels[task.state]}`,
+      filterLabel: task.mediaType ? `分析${task.mediaType === 'image' ? '图片' : '视频'} · ${labels[task.state]}` : undefined,
       detail: [task.error || task.phase, task.current].filter(Boolean).join(' · '),
     });
   }
@@ -268,6 +272,7 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
   const remaining = media.mediaCount - media.analyzed;
   if (remaining > 0) return {
     tone: 'pending', text: `CLIP 与标签 · ${remaining.toLocaleString('zh-CN')} 个待分析`,
+    filterLabel: 'CLIP 与标签待分析',
     detail: '仍有图片或视频未分析，可在节点详情手动启动分析。',
   };
   return {
@@ -503,6 +508,167 @@ const asDirectoryNode = (root: GraphNode, entry: DirectoryEntry): GraphNode => (
   ...root, id: entry.id, name: entry.label ?? entry.name, role: entry.role ?? root.role, enabled: entry.enabled ?? root.enabled, metadata: {},
 });
 
+function directoryStatus(root: GraphNode, entry: DirectoryEntry, tree: DirectoryTopology, statuses: Record<string, NodeStatus>) {
+  const inherited = statuses[root.id];
+  const own = statuses[entry.id];
+  const error = tree.inventoryErrors?.[entry.path];
+  const state = own?.state ?? (error ? 'error' : root.enabled ? inherited?.state : undefined);
+  if (!state) return undefined;
+  return { ...(own ?? inherited), id: entry.id, type: root.type, role: entry.role ?? root.role,
+    name: entry.label ?? entry.name, root: entry.location, state, indexStats: entry.indexStats ?? own?.indexStats,
+    error: own?.error ?? error ?? inherited?.error };
+}
+
+const NODE_LIST_PAGE_SIZE = 50;
+type NodeTaskStatus = (root: GraphNode, entry?: DirectoryEntry) => CardTaskStatus;
+type GraphListRow = {
+  root: GraphNode;
+  node: GraphNode;
+  entry?: DirectoryEntry;
+  parent?: GraphListRow;
+  depth: number;
+  children: GraphListRow[];
+  task: CardTaskStatus;
+};
+const taskFilterLabel = (task: CardTaskStatus) => task.filterLabel ?? task.text;
+
+function GraphNodeList({ graph, directories, statuses, getTaskStatus, selectedId, onSelect, onAdd }: {
+  graph: GraphSnapshot;
+  directories: Record<string, DirectoryTopology>;
+  statuses: Record<string, NodeStatus>;
+  getTaskStatus: NodeTaskStatus;
+  selectedId?: string;
+  onSelect: (node: GraphNode, entry?: DirectoryEntry) => void;
+  onAdd: () => void;
+}) {
+  const [filter, setFilter] = useState('');
+  const [requestedPage, setPage] = useState(0);
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const { rows, counts } = useMemo(() => {
+    const rows: GraphListRow[] = [];
+    const counts = new Map<string, number>();
+    const seen = new Set(graph.nodes.map(({ id }) => id));
+    for (const root of graph.nodes) {
+      const create = (node: GraphNode, entry?: DirectoryEntry): GraphListRow => {
+        const task = getTaskStatus(root, entry);
+        const label = taskFilterLabel(task);
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+        return { root, node, entry, task, depth: 0, children: [] };
+      };
+      const rootRow = create(root);
+      const byPath = new Map([['', rootRow]]);
+      for (const entry of directories[root.id]?.entries ?? []) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        byPath.set(entry.path, create(asDirectoryNode(root, entry), entry));
+      }
+      for (const row of byPath.values()) {
+        if (!row.entry) continue;
+        let path = row.entry.parentPath;
+        while (!byPath.has(path)) path = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+        row.parent = byPath.get(path)!;
+        row.parent.children.push(row);
+      }
+      const stack = [rootRow];
+      while (stack.length) {
+        const row = stack.pop()!;
+        rows.push(row);
+        for (let i = row.children.length - 1; i >= 0; i--) {
+          const child = row.children[i];
+          child.depth = row.depth + 1;
+          stack.push(child);
+        }
+      }
+    }
+    return { rows, counts };
+  }, [graph.nodes, directories, getTaskStatus]);
+  const filtered = useMemo(() => {
+    if (filter) return rows.filter(({ task }) => taskFilterLabel(task) === filter);
+    if (!collapsed.size) return rows;
+    let hiddenBelow = Infinity;
+    return rows.filter(({ depth, node }) => {
+      if (depth > hiddenBelow) return false;
+      hiddenBelow = collapsed.has(node.id) ? depth : Infinity;
+      return true;
+    });
+  }, [filter, rows, collapsed]);
+  const count = Math.ceil(filtered.length / NODE_LIST_PAGE_SIZE);
+  const page = Math.min(requestedPage, Math.max(0, count - 1));
+  const pageRows = new Set(filtered.slice(page * NODE_LIST_PAGE_SIZE, (page + 1) * NODE_LIST_PAGE_SIZE));
+  const visible = new Set<GraphListRow>();
+  for (const row of pageRows) {
+    let ancestor: GraphListRow | undefined = row;
+    while (ancestor && !visible.has(ancestor)) {
+      visible.add(ancestor);
+      ancestor = ancestor.parent;
+    }
+  }
+  const rowOrder = useMemo(() => new Map(rows.map((row, index) => [row, index])), [rows]);
+  const visibleRows = [...visible].sort((a, b) => rowOrder.get(a)! - rowOrder.get(b)!);
+  const options = [...new Set([...counts.keys(), ...(filter ? [filter] : [])])].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const changePage = (next: number) => {
+    setPage(next);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  };
+  return <section className="graph-node-list" aria-label="节点列表">
+    <div className="graph-list-toolbar">
+      <label htmlFor="graph-list-status">任务状态</label>
+      <select id="graph-list-status" value={filter} onChange={(event) => { setFilter(event.target.value); changePage(0); }}>
+        <option value="">全部状态</option>
+        {options.map((state) => <option key={state} value={state}>{state}（{counts.get(state) ?? 0}）</option>)}
+      </select>
+      <span className="graph-list-count" role="status">{filtered.length.toLocaleString('zh-CN')} 个节点</span>
+    </div>
+    <div className="graph-list-scroll" ref={scrollRef}>
+      {filtered.length ? <table className="graph-list-table">
+        <thead><tr><th scope="col">节点</th><th scope="col">任务状态</th></tr></thead>
+        <tbody>{visibleRows.map((row) => {
+          const { root, node, entry, task, depth, children } = row;
+          const path = entry ? `${root.name} / ${entry.path}` : statuses[root.id]?.root;
+          const expanded = !collapsed.has(node.id);
+          return <tr key={node.id} data-selected={selectedId === node.id || undefined}
+            data-context={Boolean(filter) && !pageRows.has(row) || undefined}
+            onClick={() => onSelect(root, entry)}>
+            <td>
+              <div className="graph-list-identity" style={{ paddingInlineStart: `min(${depth * 16}px, 12cqw)` }}>
+                {!filter && children.length > 0 ? <button type="button" className="graph-list-toggle"
+                  aria-expanded={expanded} aria-label={`${expanded ? '收起' : '展开'}${node.name}的子目录`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setCollapsed((current) => {
+                      const next = new Set(current);
+                      if (!next.delete(node.id)) next.add(node.id);
+                      return next;
+                    });
+                  }}>
+                  {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                </button> : <span className="graph-list-toggle-spacer" aria-hidden="true" />}
+                <span className="graph-list-icon"><ProviderIcon type={node.type} size={17} /></span>
+                <div>
+                  <button type="button" aria-current={selectedId === node.id || undefined} title={node.name}
+                    onClick={(event) => { event.stopPropagation(); onSelect(root, entry); }}>{node.name}</button>
+                  <small title={path}>{path || providerNames[node.type]}</small>
+                </div>
+              </div>
+            </td>
+            <td><span className="graph-list-state" data-tone={task.tone} title={task.detail || task.text}>
+              <i className="state-dot" aria-hidden="true" />{task.text}
+            </span></td>
+          </tr>;
+        })}</tbody>
+      </table> : <WorkspaceState variant="fill" icon={List}
+        title={rows.length ? '没有符合条件的节点' : '还没有存储节点'}
+        action={rows.length
+          ? <button className="secondary-button" onClick={() => { setFilter(''); changePage(0); }}>清除筛选</button>
+          : <button className="primary-button" onClick={onAdd}><CirclePlus size={16} />新建节点</button>} />}
+    </div>
+    {count > 1 && <footer className="graph-list-footer">
+      <WorkspacePagination label="节点列表分页" page={page} count={count} onChange={changePage} />
+    </footer>}
+  </section>;
+}
+
 type SyncEdge = Edge<{ openTask: (id: string) => void; direction: string }, 'syncTask'>;
 
 function SyncTaskEdge({ id, data, markerEnd, style, interactionWidth, ...points }: EdgeProps<SyncEdge>) {
@@ -623,6 +789,7 @@ function Dialog({
 
 function App() {
   const [view, setView] = useState<ViewId>(viewFromLocation);
+  const [graphView, setGraphView] = useState<'topology' | 'list'>('topology');
   const [graph, setGraph] = useState<GraphSnapshot>(EMPTY_GRAPH);
   const [statuses, setStatuses] = useState<Record<string, NodeStatus>>({});
   const [listingStats, setListingStats] = useState<Record<string, ListingStats | undefined>>({});
@@ -856,6 +1023,7 @@ function App() {
   };
 
   const locateGraphNode = (node: GraphNode, entry?: DirectoryEntry) => {
+    setGraphView('topology');
     setFocusBranchId(null);
     setLocateTarget(entry ? directoryId(node.id, entry.path) : node.id);
     if (entry) {
@@ -957,6 +1125,19 @@ function App() {
     return result;
   }, [backgroundTasks]);
   const taskStatusKnown = backgroundTasks !== null && !backgroundTaskError;
+  const getNodeTaskStatus = useCallback<NodeTaskStatus>((root, entry) => {
+    const id = entry?.id ?? root.id;
+    const tree = directoryTopologies[root.id];
+    const stats = (entry ? entry.indexStats : tree?.rootIndexStats) ?? statuses[id]?.indexStats;
+    const listing = listingStats[id];
+    const inventory = inventoryActivity(tree, entry?.path, Boolean(entry && stats), Boolean(entry && listing), root.type === 'photos');
+    return cardTaskStatus(tasksByNode.get(id) ?? [], inventory, {
+      enabled: root.enabled && entry?.enabled !== false,
+      known: taskStatusKnown,
+      media: nodeMediaState(stats, listing),
+      inventoryName: taskTitles[root.type === 'baidu' ? 'cloud_inventory' : 'inventory'],
+    });
+  }, [directoryTopologies, statuses, listingStats, tasksByNode, taskStatusKnown]);
   const startingCardAnalyses = useRef(new Set<string>());
   const [cardAnalysisRequests, setCardAnalysisRequests] = useState<string[]>([]);
   const startCardAnalysis = useCallback(async (id: string) => {
@@ -1017,7 +1198,6 @@ function App() {
       const tree = Object.hasOwn(directoryTopologies, node.id) ? directoryTopologies[node.id] : undefined;
       const inventory = inventoryActivity(tree, undefined, false, false, node.type === 'photos');
       const rootStats = tree?.rootIndexStats ?? statuses[node.id]?.indexStats;
-      const inventoryName = taskTitles[node.type === 'baidu' ? 'cloud_inventory' : 'inventory'];
       const branches = new Map<string, DirectoryEntry[]>();
       for (const entry of tree?.entries ?? []) {
         if (!branches.has(entry.parentPath)) branches.set(entry.parentPath, []);
@@ -1072,9 +1252,7 @@ function App() {
           inventoryWaiting: inventory.waiting,
           listingStats: listingStats[node.id],
           indexStats: rootStats,
-          taskStatus: cardTaskStatus(tasksByNode.get(node.id) ?? [], inventory, {
-            enabled: node.enabled, known: taskStatusKnown, media: nodeMediaState(rootStats, listingStats[node.id]), inventoryName,
-          }),
+          taskStatus: getNodeTaskStatus(node),
         },
         selected: selectedNodeId === node.id,
       });
@@ -1105,14 +1283,8 @@ function App() {
             inventoryWaiting: tree?.state === 'running',
             listingStats: listingStats[entry.id],
             indexStats: stats,
-            taskStatus: cardTaskStatus(tasksByNode.get(entry.id) ?? [], inventory, {
-              enabled: node.enabled && entry.enabled !== false, known: taskStatusKnown, media: nodeMediaState(stats, listingStats[entry.id]), inventoryName,
-            }),
-            status: statuses[entry.id] ? {
-              ...statuses[entry.id], indexStats: stats,
-            } : (statuses[node.id] ? {
-              ...statuses[node.id], id: entry.id, name: entry.label ?? entry.name, root: entry.location, indexStats: entry.indexStats,
-            } : undefined),
+            taskStatus: getNodeTaskStatus(node, entry),
+            status: tree && directoryStatus(node, entry, tree, statuses),
           },
           selected: node.id === selectedDirectory?.node.id && entry.path === selectedDirectory.entry.path,
           ariaLabel: `子目录：${entry.path}`,
@@ -1128,7 +1300,7 @@ function App() {
     }
     return { layoutNodes: nodes, directoryEdges, layoutGroups };
   }, [graph.nodes, selectedNodeId, selectedDirectory, statuses, connectionsByNode, baiduAppNames,
-    directoryTopologies, expandedDirectories, toggleBranch, discoverDirectories, focusBranchId, tasksByNode, taskStatusKnown, listingStats]);
+    directoryTopologies, expandedDirectories, toggleBranch, discoverDirectories, focusBranchId, getNodeTaskStatus, listingStats]);
 
   // Reuse measurements across renders so React Flow keeps handles mounted.
   const measuredNodes = useMemo(() => layoutNodes.map((original) => {
@@ -1393,6 +1565,14 @@ function App() {
             <span>{meta.detail}</span>
           </div>
           {view !== 'cleanup' && <div className="topbar-actions">
+            {view === 'graph' && <div className="graph-view-switch" role="group" aria-label="节点展示方式">
+              <button type="button" aria-pressed={graphView === 'topology'} onClick={() => setGraphView('topology')}>
+                <Network size={16} aria-hidden="true" />拓扑
+              </button>
+              <button type="button" aria-pressed={graphView === 'list'} onClick={() => setGraphView('list')}>
+                <List size={17} aria-hidden="true" />列表
+              </button>
+            </div>}
             <button className="icon-button" onClick={refreshWorkspace} disabled={loading && !hasOwnRefresh}
               title={viewingTasks ? '刷新后台任务' : '刷新数据'} aria-label={viewingTasks ? '刷新后台任务' : '刷新数据'}>
               <RefreshCw size={18} className={loading && !hasOwnRefresh ? 'spin' : ''} />
@@ -1429,6 +1609,8 @@ function App() {
           ) : view === 'graph' ? (
             <GraphWorkspace
               graph={graph}
+              graphView={graphView}
+              getNodeTaskStatus={getNodeTaskStatus}
               nodes={flowNodes}
               edges={flowEdges}
               statuses={statuses}
@@ -1441,7 +1623,9 @@ function App() {
               onFocusedBranch={onFocusedBranch}
               selectedEdge={selectedEdge}
               selectedTask={selectedTask}
-              status={selectedNode ? statuses[selectedNode.id] : selectedDirectory ? statuses[selectedDirectory.entry.id] : undefined}
+              status={selectedNode ? statuses[selectedNode.id] : selectedDirectory && selectedTree
+                ? directoryStatus(selectedDirectory.node, selectedDirectory.entry, selectedTree, statuses)
+                : selectedDirectory ? statuses[selectedDirectory.entry.id] : undefined}
               inventoryRunning={selectedTree?.state === 'running'}
               inventory={selectedInventory}
               inventoryVersion={selectedInventoryVersion}
@@ -1467,6 +1651,11 @@ function App() {
                 }
               }}
               onLocateNode={locateGraphNode}
+              onSelectListNode={(node, entry) => {
+                setFocusBranchId(null);
+                setLocateTarget(null);
+                selectGraphNode(node, entry);
+              }}
               onSelectEdge={selectEdge}
               onPaneClick={() => { setSelectedNodeId(null); setSelectedDirectory(null); setSelectedEdgeId(null); }}
               onDelete={deleteSelection}
@@ -1668,6 +1857,8 @@ function InspectorResizeHandle() {
 
 function GraphWorkspace({
   graph,
+  graphView,
+  getNodeTaskStatus,
   nodes,
   edges,
   statuses,
@@ -1694,6 +1885,7 @@ function GraphWorkspace({
   onCollapseDirectories,
   onSelectNode,
   onLocateNode,
+  onSelectListNode,
   onSelectEdge,
   onPaneClick,
   onDelete,
@@ -1706,6 +1898,8 @@ function GraphWorkspace({
   run,
 }: {
   graph: GraphSnapshot;
+  graphView: 'topology' | 'list';
+  getNodeTaskStatus: NodeTaskStatus;
   nodes: CanvasNode[];
   edges: Edge[];
   statuses: Record<string, NodeStatus>;
@@ -1732,6 +1926,7 @@ function GraphWorkspace({
   onCollapseDirectories: () => void;
   onSelectNode: (node: CanvasNode) => void;
   onLocateNode: (node: GraphNode, entry?: DirectoryEntry) => void;
+  onSelectListNode: (node: GraphNode, entry?: DirectoryEntry) => void;
   onSelectEdge: (id: string) => void;
   onPaneClick: () => void;
   onDelete: () => void;
@@ -1789,7 +1984,7 @@ function GraphWorkspace({
     void flow.setViewport(viewport, { duration });
   }, [flow, overviewForSize]);
   useEffect(() => {
-    if (!flow || !overviewBounds || locateTarget || (fittedFlow.current === flow && !fitRequested)) return;
+    if (graphView !== 'topology' || !flow || !overviewBounds || locateTarget || (fittedFlow.current === flow && !fitRequested)) return;
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {
         fittedFlow.current = flow;
@@ -1805,7 +2000,7 @@ function GraphWorkspace({
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [flow, overviewBounds, fitOverview, fitRequested, locateTarget]);
+  }, [flow, overviewBounds, fitOverview, fitRequested, locateTarget, graphView]);
   const hasDirectoryMap = nodes.some(({ data }) => Boolean(data.directory));
   const isChildEdge = (edge: Edge) => edge.type === 'directory' && edge.source !== edge.target;
   const hasChildren = edges.some((edge) => edge.source === focusBranchId && isChildEdge(edge));
@@ -1813,7 +2008,7 @@ function GraphWorkspace({
     edge.type === 'directory' && edge.source === focusBranchId && edge.target === edge.source);
   const waitingForChildren = Boolean(branchToggle?.data?.toggle?.discovering) && !hasChildren;
   useLayoutEffect(() => {
-    if (!flow || !locateTarget) return;
+    if (graphView !== 'topology' || !flow || !locateTarget) return;
     const node = nodes.find(({ id }) => id === locateTarget);
     if (!node) return;
     const frame = requestAnimationFrame(() => {
@@ -1827,9 +2022,9 @@ function GraphWorkspace({
       onLocated(locateTarget);
     });
     return () => cancelAnimationFrame(frame);
-  }, [flow, locateTarget, nodes, onLocated, canvasSize]);
+  }, [flow, locateTarget, nodes, onLocated, canvasSize, graphView]);
   useEffect(() => {
-    if (!flow || !focusBranchId || waitingForChildren) return;
+    if (graphView !== 'topology' || !flow || !focusBranchId || waitingForChildren) return;
     const frame = requestAnimationFrame(() => {
       const ids = new Set([focusBranchId]);
       for (const edge of flow.getEdges()) {
@@ -1849,10 +2044,11 @@ function GraphWorkspace({
       onFocusedBranch();
     });
     return () => cancelAnimationFrame(frame);
-  }, [flow, focusBranchId, onFocusedBranch, waitingForChildren]);
+  }, [flow, focusBranchId, onFocusedBranch, waitingForChildren, graphView]);
   return (
     <div className="graph-layout">
       <div className="graph-canvas" ref={canvasRef}>
+        <div className="graph-map-layer" inert={graphView !== 'topology'} aria-hidden={graphView !== 'topology'}>
         <div className="graph-toolbar">
           <div className="graph-legend">
             <span>来源 <ArrowRight size={19} aria-hidden="true" /> 目标</span>
@@ -1917,6 +2113,15 @@ function GraphWorkspace({
             action={<button className="primary-button" onClick={onAdd}><CirclePlus size={16} />新建节点</button>}
           />
         )}
+        </div>
+        {graphView === 'list' && <GraphNodeList graph={graph} directories={directories} statuses={statuses} getTaskStatus={getNodeTaskStatus}
+          selectedId={selectedNode?.id ?? selectedDirectory?.entry.id} onAdd={onAdd}
+          onSelect={(node, entry) => {
+            onSelectListNode(node, entry);
+            if (window.matchMedia('(max-width: 760px)').matches) {
+              requestAnimationFrame(() => document.getElementById('graph-inspector')?.scrollIntoView({ block: 'start' }));
+            }
+          }} />}
       </div>
 
       <InspectorResizeHandle />
@@ -1953,7 +2158,7 @@ function GraphWorkspace({
         ) : selectedEdge ? (
           <SyncTaskInspector edge={selectedEdge} task={selectedTask} graph={graph} working={working} onDelete={onDelete} />
         ) : (
-          <WorkspaceState variant="fill" icon={Network} title="选择节点或连线" />
+          <WorkspaceState variant="fill" icon={Network} title={graphView === 'list' ? '选择节点' : '选择节点或连线'} />
         )}
       </aside>
     </div>

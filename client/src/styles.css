@@ -427,6 +427,151 @@ code {
   container-type: inline-size;
 }
 
+.graph-view-switch {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.graph-view-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.graph-view-switch button:hover { color: var(--ink); }
+.graph-view-switch button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 3px #18200024;
+}
+
+.graph-map-layer {
+  position: absolute;
+  inset: 0;
+}
+
+.graph-map-layer[aria-hidden="true"] { visibility: hidden; }
+
+.graph-node-list {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--surface);
+}
+
+.graph-list-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px clamp(12px, 3cqw, 26px);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.graph-list-toolbar select {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.graph-list-count {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.graph-list-scroll { overflow: auto; }
+.graph-list-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; text-align: left; }
+.graph-list-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+}
+.graph-list-table th, .graph-list-table td {
+  padding: 10px clamp(12px, 3cqw, 26px);
+  border-bottom: 1px solid var(--line);
+}
+.graph-list-table th:last-child { width: clamp(120px, 39cqw, 240px); }
+.graph-list-table tbody tr { cursor: pointer; }
+.graph-list-table tbody tr:hover { background: var(--canvas); }
+.graph-list-table tbody tr[data-selected] { background: #edf5d9; }
+.graph-list-table tr[data-context] .graph-list-state { opacity: .72; }
+.graph-list-table tr[data-selected] td:first-child { box-shadow: inset 3px 0 #719818; }
+.graph-list-identity { display: flex; align-items: center; gap: 10px; }
+.graph-list-identity > div { min-width: 0; }
+.graph-list-identity .graph-list-toggle, .graph-list-toggle-spacer { flex: 0 0 22px; }
+.graph-list-identity .graph-list-toggle {
+  display: grid;
+  place-items: center;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+.graph-list-identity .graph-list-toggle:hover { background: var(--surface-2); color: var(--ink); }
+.graph-list-identity .graph-list-toggle-spacer { width: 22px; }
+.graph-list-icon { display: grid; place-items: center; flex: 0 0 22px; color: var(--muted); }
+.graph-list-icon img { width: 22px; height: 22px; object-fit: contain; }
+.graph-list-identity button, .graph-list-identity small {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.graph-list-identity button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+.graph-list-identity small { margin-top: 3px; font-size: 12px; color: var(--muted); }
+.graph-list-state { display: inline-flex; align-items: baseline; gap: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.graph-list-state .state-dot { flex: 0 0 7px; background: var(--task-color, #989d95); }
+.graph-list-state[data-tone="running"] { --task-color: #1554ad; }
+.graph-list-state[data-tone="pending"] { --task-color: #c98528; }
+.graph-list-state[data-tone="failed"] { --task-color: #ae283b; }
+.graph-list-state[data-tone="partial"] { --task-color: #9a441e; }
+.graph-list-state[data-tone="completed"] { --task-color: #176944; }
+.graph-list-footer { display: flex; justify-content: flex-end; padding: 6px 14px; border-top: 1px solid var(--line); }
+
+@media (max-width: 560px) {
+  .graph-view-switch button { padding-inline: 6px; }
+  .graph-view-switch button svg { display: none; }
+}
+
 .graph-toolbar {
   position: absolute;
   z-index: 5;
