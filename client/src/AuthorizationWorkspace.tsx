@@ -1,4 +1,4 @@
-import { ExternalLink, HardDrive, KeyRound, Plus } from 'lucide-react';
+import { Cpu, ExternalLink, HardDrive, KeyRound, LoaderCircle, Plus } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from './api';
 import baiduLogo from './assets/baidu-netdisk.png';
@@ -10,8 +10,57 @@ const stateLabels = {
   configured: '待授权', authorizing: '等待授权回调', authorized: '已授权', expired: '凭证已过期', error: '授权未完成',
 };
 
+const BAIDU_OPEN_PLATFORM_URL = 'https://pan.baidu.com/union/console/applist';
+
 function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
+}
+
+function BaiduCallbackGuide({ error, busy, tunnelError, onStartTunnel }: {
+  error: string;
+  busy: boolean;
+  tunnelError: string;
+  onStartTunnel: () => void;
+}) {
+  return (
+    <div className="baidu-callback-guide" role="alert">
+      <p className="baidu-callback-guide-error">{error}</p>
+      <p className="baidu-callback-guide-intro">
+        连接百度网盘前，需要先建立一条安全通道，让百度网盘能把授权结果送回本机。点下面的按钮即可自动完成：
+      </p>
+      <div className="baidu-callback-tunnel">
+        <button type="button" className="primary-button" disabled={busy} onClick={onStartTunnel}>
+          {busy ? '正在建立…' : '自动建立安全通道'}
+        </button>
+      </div>
+      {tunnelError && <p className="baidu-callback-guide-error">{tunnelError}</p>}
+      <p className="baidu-callback-tunnel-hint">首次使用需要本机已安装 ngrok；如未安装，请先到 https://ngrok.com 下载安装并登录。</p>
+    </div>
+  );
+}
+
+function TunnelReady({ callbackUrl }: { callbackUrl: string }) {
+  return (
+    <div className="baidu-callback-guide" role="status">
+      <p className="baidu-callback-guide-intro">安全通道已就绪，接下来到百度开放平台创建应用并完成授权：</p>
+      <div className="baidu-callback-tunnel">
+        <span className="baidu-callback-tunnel-label">回调地址</span>
+        <code className="baidu-callback-tunnel-url">{callbackUrl}/api/baidu/oauth/callback</code>
+      </div>
+      <ol className="baidu-callback-guide-steps">
+        <li>
+          打开百度网盘开放平台，创建一个应用：
+          <div className="baidu-callback-tunnel">
+            <a className="primary-button" href={BAIDU_OPEN_PLATFORM_URL} target="_blank" rel="noopener noreferrer">
+              <ExternalLink size={16} />打开百度网盘开放平台
+            </a>
+          </div>
+        </li>
+        <li>进入应用的「应用详情 → 安全设置」，把上面的回调地址填到「授权回调地址」，保存后复制 AppKey 和 SecretKey。</li>
+        <li>回到这里，点击上方「添加百度网盘开放平台授权」，粘贴 AppKey 和 SecretKey 即可开始授权。</li>
+      </ol>
+    </div>
+  );
 }
 
 function NodeLinks({ nodes, onView }: { nodes: StorageBinding[]; onView: (id: string) => void }) {
@@ -39,6 +88,8 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const [diskError, setDiskError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [tunnelError, setTunnelError] = useState('');
   const [custom, setCustom] = useState(false);
   const [appName, setAppName] = useState('');
   const [appNameEdit, setAppNameEdit] = useState<{ id: string; value: string } | null>(null);
@@ -47,10 +98,34 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const [fallbackLink, setFallbackLink] = useState<{ id: string; url: string } | null>(null);
   const [confirmation, setConfirmation] = useState<{ item: BaiduConnectionEntry; action: 'remove' | 'renew' } | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [runtime, setRuntime] = useState<Awaited<ReturnType<typeof api.runtimeEnvironmentStatus>> | null>(null);
+  const [runtimeError, setRuntimeError] = useState('');
+  const [installing, setInstalling] = useState(false);
+  const [environmentTick, setEnvironmentTick] = useState(0);
 
   useEffect(() => {
     if (confirmation && !dialogRef.current?.open) dialogRef.current?.showModal();
   }, [confirmation]);
+
+  useEffect(() => {
+    let active = true;
+    let timeout: number | undefined;
+    const load = async () => {
+      try {
+        const value = await api.runtimeEnvironmentStatus();
+        if (!active) return;
+        setRuntime(value);
+        setRuntimeError('');
+        if (value.task && ['pending', 'running'].includes(value.task.state)) {
+          timeout = window.setTimeout(() => void load(), 1_500);
+        }
+      } catch (error) {
+        if (active) setRuntimeError(errorMessage(error, '无法读取运行环境状态'));
+      }
+    };
+    void load();
+    return () => { active = false; window.clearTimeout(timeout); };
+  }, [refreshVersion, environmentTick]);
 
   useEffect(() => {
     let active = true;
@@ -89,6 +164,31 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
     void load();
     return () => { active = false; window.clearTimeout(timeout); };
   }, [refreshVersion, busy]);
+
+  const startTunnel = async () => {
+    setTunnelBusy(true);
+    setTunnelError('');
+    try {
+      setConfig(await api.startBaiduCallbackTunnel());
+    } catch (error) {
+      setTunnelError(errorMessage(error, '无法建立 HTTPS 隧道'));
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const installEnvironment = async () => {
+    setInstalling(true);
+    setRuntimeError('');
+    try {
+      setRuntime(await api.installRuntimeEnvironment());
+      setEnvironmentTick((value) => value + 1);
+    } catch (error) {
+      setRuntimeError(errorMessage(error, '无法启动算法环境安装'));
+    } finally {
+      setInstalling(false);
+    }
+  };
 
   const authorize = async (connection?: BaiduConnectionEntry) => {
     const tab = window.open('about:blank', '_blank');
@@ -151,6 +251,12 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const readyToAuthorize = Boolean(config?.callbackOrigin
     && (custom ? appName.trim() && appKey.trim() && secretKey.trim() : config.configured));
   const canAuthorize = readyToAuthorize && !busy;
+  const clip = runtime?.clip ?? null;
+  const environmentTask = runtime?.task ?? null;
+  const environmentRunning = Boolean(environmentTask && ['pending', 'running'].includes(environmentTask.state));
+  const environmentFailed = Boolean(environmentTask && ['failed', 'interrupted'].includes(environmentTask.state));
+  const environmentTone = clip?.installed ? 'success' : environmentFailed ? 'error' : undefined;
+  const environmentLabel = clip?.installed ? '已安装' : environmentRunning ? '安装中' : environmentFailed ? '安装失败' : '未安装';
 
   return (
     <div className="ui-workspace authorization-workspace">
@@ -189,7 +295,13 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
             </div>
           </form>
         </header>
-        {(configError || config?.error) && <WorkspaceState variant="inline" kind="error" title={configError || config?.error || ''} />}
+        {configError && <WorkspaceState variant="inline" kind="error" title={configError} />}
+        {!configError && config?.error && (
+          <BaiduCallbackGuide error={config.error} busy={tunnelBusy} tunnelError={tunnelError} onStartTunnel={() => void startTunnel()} />
+        )}
+        {!configError && !config?.error && config?.tunnel?.running && config.tunnel.url && (
+          <TunnelReady callbackUrl={config.tunnel.url} />
+        )}
         {actionError && <WorkspaceState variant="inline" kind="error" title={actionError} />}
         {connectionError && <WorkspaceState variant="inline" kind="error" title={connectionError} />}
         {!connectionError && connections === null && (
@@ -282,6 +394,41 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
                   </button>
                 </li>
               ))}
+            </ul>
+          )}
+      </section>
+
+      <section className="ui-surface authorization-section" aria-labelledby="authorization-environment">
+        <header>
+          <div className="authorization-heading">
+            <span className="authorization-disk-icon"><Cpu size={23} /></span>
+            <div><h2 id="authorization-environment">运行时环境</h2><span>本机算法与媒体分析依赖</span></div>
+          </div>
+        </header>
+        {runtimeError ? <WorkspaceState variant="inline" kind="error" title={runtimeError} />
+          : !runtime ? <WorkspaceState variant="inline" kind="loading" title="正在读取运行环境…" />
+          : (
+            <ul className="authorization-list">
+              <li>
+                <div className="authorization-item">
+                  <div className="authorization-item-title">
+                    <strong>算法环境（Chinese-CLIP）</strong>
+                    <span className="status-chip" data-tone={environmentTone}><i />{environmentLabel}</span>
+                  </div>
+                  {clip?.installed
+                    ? <code>{clip.python} · {clip.variant}</code>
+                    : <p className="authorization-error">用于图片与视频的智能分类和语义搜索。安装会初始化本机 Python 环境，并下载 Chinese-CLIP 模型（约 200 MB）。</p>}
+                  {environmentRunning && <div className="authorization-app-meta">{environmentTask?.current || environmentTask?.phase || '正在安装…'}</div>}
+                  {environmentFailed && environmentTask?.error && <p className="authorization-error">{environmentTask.error}</p>}
+                </div>
+                {!clip?.installed && (
+                  <button type="button" className="primary-button" disabled={installing || environmentRunning}
+                    onClick={() => void installEnvironment()}>
+                    {environmentRunning && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+                    {environmentRunning ? '安装中…' : '安装算法环境'}
+                  </button>
+                )}
+              </li>
             </ul>
           )}
       </section>

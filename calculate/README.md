@@ -115,11 +115,13 @@ Node 不保存节点定义或授权；Algo 不保存媒体索引。Calculate 管
 
 ## 百度目录授权配置
 
-目录授权通过公共 HTTPS 地址回调 State API。State API 进程需要配置：
+目录授权需要通过公共 HTTPS 地址回调 State API。推荐在授权页直接点击
+「自动建立安全通道」：Cubby 会在本机启动 ngrok 隧道，把得到的 HTTPS 地址自动作为
+回调地址，无需手动设置环境变量或重启服务。
 
-```bash
-BAIDU_OAUTH_REDIRECT_URI=https://state.example.com/api/baidu/oauth/callback
-```
+随后到 [百度网盘开放平台](https://pan.baidu.com/union/console/applist) 创建应用，
+在「应用详情 → 安全设置」里把回调地址（`https://…/api/baidu/oauth/callback`）填入
+「授权回调地址」，复制 AppKey 与 SecretKey 回到授权页填写即可。授权期间请保持隧道运行。
 
 AppKey 和 SecretKey 由用户在新建授权连接时成对填写，服务端将它们保存在该连接
 的私有配置中，重新授权时继续使用该连接的凭据。也可通过 `BAIDU_APP_KEY` 和
@@ -127,19 +129,26 @@ AppKey 和 SecretKey 由用户在新建授权连接时成对填写，服务端�
 可用 `BAIDU_APP_NAME` 设置默认应用在百度开放平台的名称。自有应用在新建授权时填写名称，
 已有连接可在授权页补填应用名称，无需重新授权。
 
+服务端部署（不通过授权页自动隧道）时，可显式配置环境变量作为回调地址：
+
+```bash
+BAIDU_OAUTH_REDIRECT_URI=https://state.example.com/api/baidu/oauth/callback
+```
+
 `BAIDU_OAUTH_REDIRECT_URI` 必须是公共 HTTPS 地址，路径固定为
 `/api/baidu/oauth/callback`，并与百度开放平台后台完全一致。本地 `127.0.0.1`
 开发服务不会被当作默认回调；未配置有效回调时，服务会拒绝发起百度授权。
 
-本机试用可在仓库根目录启动 ngrok。仓库内的策略只允许百度回调请求：
+也可手动在仓库根目录启动 ngrok（等价于授权页的「自动建立安全通道」）。
+仓库内的策略只允许百度回调请求：
 
 ```bash
 ngrok http http://127.0.0.1:4190 \
   --traffic-policy-file calculate/ngrok-baidu-callback.yml --inspect=false
 ```
 
-将 ngrok 输出的 HTTPS 地址拼上 `/api/baidu/oauth/callback`，原样填写到百度开放
-平台和 `BAIDU_OAUTH_REDIRECT_URI`，再重启 Calculate。授权期间保持隧道运行。
+手动方式需要把 ngrok 输出的 HTTPS 地址拼上 `/api/baidu/oauth/callback`，原样填写到
+百度开放平台和 `BAIDU_OAUTH_REDIRECT_URI`，再重启 Calculate。
 
 ## 启动与验证
 

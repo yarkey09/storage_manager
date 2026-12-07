@@ -24,6 +24,7 @@ import type {
   NodeDatabase,
   NodeStatus,
   BackgroundTask,
+  RuntimeEnvironmentStatus,
   SyncTask,
 } from './types';
 
@@ -50,6 +51,14 @@ export class ApiRequestError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
   }
+}
+
+export interface BaiduAuthorizationStatus {
+  configured: boolean;
+  callbackOrigin: string | null;
+  defaultAppName: string | null;
+  error: string | null;
+  tunnel: { running: boolean; url: string | null };
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -94,13 +103,14 @@ export const api = {
     request<{ connections: BaiduConnectionEntry[] }>('/api/baidu/connections'),
   mountedVolumes: () =>
     request<{ supported: boolean; volumes: MountedVolume[] }>('/api/system/volumes'),
+  runtimeEnvironmentStatus: () =>
+    request<RuntimeEnvironmentStatus>('/api/system/runtime-environment'),
+  installRuntimeEnvironment: () =>
+    request<RuntimeEnvironmentStatus>('/api/system/runtime-environment/install', { method: 'POST' }),
   baiduAuthorizationStatus: () =>
-    request<{
-      configured: boolean;
-      callbackOrigin: string | null;
-      defaultAppName: string | null;
-      error: string | null;
-    }>('/api/baidu/config'),
+    request<BaiduAuthorizationStatus>('/api/baidu/config'),
+  startBaiduCallbackTunnel: () =>
+    request<BaiduAuthorizationStatus>('/api/baidu/oauth/tunnel', { method: 'POST' }),
   deleteBaiduConnection: (id: string) =>
     request<{ deleted: boolean }>(`/api/baidu/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setBaiduConnectionAppName: (id: string, appName: string) =>

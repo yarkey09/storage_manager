@@ -130,7 +130,7 @@ const VIEW_META = {
   cleanup: { label: '存储清理', icon: HardDrive, title: '存储清理', detail: '查找可清理的文件' },
   files: { label: '全局搜索', icon: Database, title: '全局搜索', detail: '跨节点浏览与搜索' },
   tags: { label: '智能分类', icon: Tags, title: '智能分类', detail: '按类别浏览各节点的图片和视频' },
-  authorization: { label: '授权', icon: KeyRound, title: '授权', detail: '管理 Cubby 的外部存储接入' },
+  authorization: { label: '设置', icon: KeyRound, title: '设置', detail: '管理外部存储接入与本机运行环境' },
 } satisfies Record<ViewId, { label: string; icon: typeof Network; title: string; detail: string }>;
 
 function viewFromLocation(): ViewId {
@@ -2703,6 +2703,7 @@ const taskTitles: Record<BackgroundTask['type'], string> = {
   restore: '检查网盘数据库副本',
   media_import: '导入媒体分析结果',
   transfer: '节点间传输',
+  environment: '安装算法环境',
 };
 
 function BackgroundTaskWorkspace({

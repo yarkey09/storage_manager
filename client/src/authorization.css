@@ -6,6 +6,16 @@
 .authorization-heading h2 { margin: 0 0 3px; font-size: 16px; }
 .authorization-heading div > span, .authorization-nodes > span, .authorization-item code { color: var(--muted); font-size: 12px; }
 .authorization-error { margin: 0; overflow-wrap: anywhere; color: var(--error-ink); font-size: 13px; }
+.baidu-callback-guide { display: grid; gap: 10px; margin: 0; padding: 14px 18px; border-top: 1px solid var(--line); }
+.baidu-callback-guide-error { margin: 0; color: var(--error-ink); font-size: 13px; }
+.baidu-callback-guide-intro { margin: 0; font-size: 13px; line-height: 1.6; }
+.baidu-callback-guide-steps { display: grid; gap: 8px; margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.6; }
+.baidu-callback-guide-steps code { overflow-wrap: anywhere; }
+.baidu-callback-tunnel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.baidu-callback-tunnel-hint { color: var(--muted); font-size: 12px; }
+.baidu-callback-tunnel-label { color: var(--muted); font-size: 12px; }
+.baidu-callback-tunnel-url { display: inline-block; padding: 8px 10px; overflow-wrap: anywhere; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); font-size: 12px; }
+.baidu-callback-guide a.primary-button { text-decoration: none; }
 .authorization-list, .authorization-paths { list-style: none; margin: 0; padding: 0; }
 .authorization-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 18px; }
 .authorization-item { display: grid; min-width: 0; gap: 7px; }

@@ -437,6 +437,10 @@ async function handleBaidu(req, res, url) {
     sendJson(res, 200, service.baiduAuthorizationStatus());
     return;
   }
+  if (req.method === 'POST' && url.pathname === '/api/baidu/oauth/tunnel') {
+    sendJson(res, 200, await service.startBaiduCallbackTunnel());
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/baidu/oauth/callback') {
     try {
       const connection = await service.completeBaiduAuthorization({
@@ -622,6 +626,14 @@ async function handleDomain(req, res, url) {
     sendJson(res, 200, await service.systemPhotosStatus(req.method === 'POST'));
     return;
   }
+  if (url.pathname === '/api/system/runtime-environment' && req.method === 'GET') {
+    sendJson(res, 200, service.runtimeEnvironmentStatus());
+    return;
+  }
+  if (url.pathname === '/api/system/runtime-environment/install' && req.method === 'POST') {
+    sendJson(res, 202, service.installClipEnvironment());
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/files') {
     sendJson(res, 200, {
       files: service.listFiles({
@@ -804,6 +816,7 @@ server.listen(PORT, HOST, () => {
 
 function shutdown() {
   service.stopDirectoryDiscoveries();
+  service.stopBaiduCallbackTunnel();
   server.close(() => {
     repository.close();
     process.exit(0);

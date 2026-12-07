@@ -102,7 +102,7 @@ export type MountedVolume = { name: string; path: string; nodes: StorageBinding[
 
 export interface BackgroundTask {
   id: string;
-  type: 'cloud_inventory' | 'inventory' | 'fingerprint' | 'duplicates' | 'cleanup' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer';
+  type: 'cloud_inventory' | 'inventory' | 'fingerprint' | 'duplicates' | 'cleanup' | 'media_analysis' | 'publish' | 'restore' | 'media_import' | 'transfer' | 'environment';
   state: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'interrupted' | 'cancelled' | 'draft';
   nodeId: string | null;
   nodeName: string | null;
@@ -118,6 +118,11 @@ export interface BackgroundTask {
   clipExecution?: { processId: number; threadId: number | null };
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RuntimeEnvironmentStatus {
+  clip: { installed: boolean; python: string | null; variant: string };
+  task: BackgroundTask | null;
 }
 
 export interface SyncTask {

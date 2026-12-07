@@ -6,7 +6,7 @@
   "description": "Stateful orchestration service for Cubby nodes, files, sync, duplicates and media search",
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check index.js && node --check server.mjs && node --check service.js && node --check state/repository.js && node --check system/folder-picker.js && node --check graph/node-graph.js && node --check core/errors.js",
+    "check": "node --check index.js && node --check server.mjs && node --check service.js && node --check state/repository.js && node --check system/folder-picker.js && node --check system/ngrok-tunnel.js && node --check graph/node-graph.js && node --check core/errors.js",
     "test": "node --test tests/"
   },
   "engines": {

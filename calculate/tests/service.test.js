@@ -2209,6 +2209,7 @@ test('baidu connection owns tokens and nodes select authorized_paths explicitly'
       callbackOrigin: 'https://state.example.test',
       defaultAppName: '默认相册应用',
       error: null,
+      tunnel: { running: false, url: null },
     });
     await assert.rejects(
       service.beginBaiduAuthorization({ name: '不完整的凭据', appKey: 'user-app-key' }),
@@ -2294,6 +2295,7 @@ test('manual Baidu credentials can start OAuth with only a server callback confi
       callbackOrigin: 'https://state.example.test',
       defaultAppName: null,
       error: null,
+      tunnel: { running: false, url: null },
     });
     await assert.rejects(service.beginBaiduAuthorization({}), /请填写 AppKey 和 SecretKey/);
     const result = await service.beginBaiduAuthorization({ appKey: 'user-app-key', secretKey: 'user-secret-key' });
@@ -3123,6 +3125,47 @@ test('baidu authorization requires a public HTTPS State API callback', async () 
       );
     }
     assert.deepEqual(repository.listBaiduConnections(), []);
+  });
+});
+
+test('baidu authorization can auto-start a callback tunnel', async () => {
+  await withService(async ({ repository }) => {
+    let stopped = false;
+    const service = new CalculateService(repository, {
+      clipAnalyzer: null,
+      baiduOAuthConfig: { appKey: 'server-key', secretKey: 'server-secret' },
+      ngrokTunnel: {
+        isAvailable: async () => true,
+        start: async () => ({ url: 'https://abc-123.ngrok-free.app', stop: () => { stopped = true; } }),
+      },
+    });
+    assert.equal(
+      service.baiduAuthorizationStatus().error,
+      '百度授权回调尚未配置：请在服务端设置 BAIDU_OAUTH_REDIRECT_URI',
+    );
+    const status = await service.startBaiduCallbackTunnel();
+    assert.equal(status.error, null);
+    assert.equal(status.callbackOrigin, 'https://abc-123.ngrok-free.app');
+    assert.equal(status.configured, true);
+    assert.deepEqual(status.tunnel, { running: true, url: 'https://abc-123.ngrok-free.app' });
+    const again = await service.startBaiduCallbackTunnel();
+    assert.equal(again.tunnel.running, true);
+    service.stopBaiduCallbackTunnel();
+    assert.equal(stopped, true);
+    assert.equal(service.baiduAuthorizationStatus().tunnel.running, false);
+  });
+});
+
+test('baidu callback tunnel reports when ngrok is missing', async () => {
+  await withService(async ({ repository }) => {
+    const service = new CalculateService(repository, {
+      clipAnalyzer: null,
+      ngrokTunnel: {
+        isAvailable: async () => false,
+        start: async () => { throw new Error('should not start'); },
+      },
+    });
+    await assert.rejects(service.startBaiduCallbackTunnel(), /未检测到 ngrok/);
   });
 });
 

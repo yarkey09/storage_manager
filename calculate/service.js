@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -25,6 +25,7 @@ import { duplicateRootIdentity, unlinkDuplicateCopy, unlinkLocalFile, verifyDupl
 import { isAppleDoublePath, readAppleDouble } from './system/apple-double.js';
 import { ClipWorkerPool } from './system/clip-worker.js';
 import { folderIdentity, listMountedVolumes } from './system/folder-picker.js';
+import { ngrokAvailable, startNgrokTunnel } from './system/ngrok-tunnel.js';
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v']);
@@ -290,6 +291,10 @@ export class CalculateService {
       secretKey: process.env.BAIDU_SECRET_KEY,
       redirectUri: process.env.BAIDU_OAUTH_REDIRECT_URI,
     },
+    ngrokTunnel = {
+      isAvailable: () => ngrokAvailable(),
+      start: () => startNgrokTunnel(),
+    },
     clipAnalyzer = DEFAULT_CLIP_ANALYZER,
     clipWorkers = new ClipWorkerPool({
       command: CLIP_PYTHON, args: ['-m', 'vision_clip', 'worker', '--variant', CLIP_VARIANT], cwd: CLIP_ROOT,
@@ -306,8 +311,11 @@ export class CalculateService {
     this.photosBridge = photosBridge;
     this.baiduProviderFactory = baiduProviderFactory;
     this.baiduOAuthConfig = baiduOAuthConfig;
+    this.ngrokTunnel = ngrokTunnel;
+    this.baiduTunnel = null;
     this.clipAnalyzer = clipAnalyzer;
     this.clipWorkers = clipWorkers;
+    this.clipEnvironmentInstall = null;
     this.automaticClipHandoffs = new Map();
     this.clipQueryEncoder = clipQueryEncoder;
     this.queryVectors = new Map();
@@ -1802,6 +1810,7 @@ export class CalculateService {
         callbackOrigin: null,
         defaultAppName,
         error: error.message,
+        tunnel: this.#baiduTunnelStatus(),
       };
     }
     return {
@@ -1810,6 +1819,7 @@ export class CalculateService {
       callbackOrigin: new URL(redirectUri).origin,
       defaultAppName,
       error: null,
+      tunnel: this.#baiduTunnelStatus(),
     };
   }
 
@@ -1876,8 +1886,37 @@ export class CalculateService {
     }
   }
 
+  #baiduRedirectUri() {
+    const tunnelUrl = this.baiduTunnel?.url;
+    return tunnelUrl
+      ? new URL(OAUTH_CALLBACK_PATH, tunnelUrl).toString()
+      : this.baiduOAuthConfig?.redirectUri;
+  }
+
+  #baiduTunnelStatus() {
+    return {
+      running: Boolean(this.baiduTunnel?.url),
+      url: this.baiduTunnel?.url ?? null,
+    };
+  }
+
+  async startBaiduCallbackTunnel() {
+    if (this.baiduTunnel?.url) return this.baiduAuthorizationStatus();
+    if (!(await this.ngrokTunnel.isAvailable())) {
+      throw new Error('未检测到 ngrok。请先安装（https://ngrok.com/download）并登录：ngrok config add-authtoken <token>');
+    }
+    const tunnel = await this.ngrokTunnel.start();
+    this.baiduTunnel = tunnel;
+    return this.baiduAuthorizationStatus();
+  }
+
+  stopBaiduCallbackTunnel() {
+    this.baiduTunnel?.stop?.();
+    this.baiduTunnel = null;
+  }
+
   #validatedBaiduCallback() {
-    const redirectUri = String(this.baiduOAuthConfig?.redirectUri || '').trim();
+    const redirectUri = String(this.#baiduRedirectUri() || '').trim();
     if (!redirectUri) {
       throw new Error('百度授权回调尚未配置：请在服务端设置 BAIDU_OAUTH_REDIRECT_URI');
     }
@@ -3159,6 +3198,65 @@ export class CalculateService {
     // The request only starts the check. Its outcome is recorded in the background task.
     void pending.catch(() => {});
     return this.cleanupCheckStatus(options);
+  }
+
+  runtimeEnvironmentStatus() {
+    const python = this.clipWorkers.command;
+    const pythonInstalled = existsSync(python);
+    const variant = CLIP_VARIANT;
+    const modelDir = join(CLIP_ROOT, 'models', 'chinese-clip-vit-b16');
+    const modelInstalled = existsSync(join(modelDir, 'onnx', `vision_model_${variant}.onnx`))
+      && existsSync(join(modelDir, 'onnx', `text_model_${variant}.onnx`));
+    return {
+      clip: {
+        installed: pythonInstalled && modelInstalled,
+        python: pythonInstalled ? python : null,
+        variant,
+      },
+      task: this.clipEnvironmentInstall,
+    };
+  }
+
+  installClipEnvironment() {
+    const status = this.runtimeEnvironmentStatus();
+    if (status.clip.installed) return status;
+    const running = this.clipEnvironmentInstall;
+    if (running && ['pending', 'running'].includes(running.state)) return status;
+    const update = this.#beginBackgroundTask('environment', null, { phase: '初始化算法环境' });
+    update({ state: 'running', current: null });
+    const task = this.backgroundTasks.get(update.id);
+    this.clipEnvironmentInstall = task;
+    const setup = join(CLIP_ROOT, 'scripts', 'setup.sh');
+    const child = spawn('bash', [setup], { cwd: CLIP_ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    let buffer = '';
+    let lastLine = '';
+    const tail = (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      const line = [...lines].reverse().find((text) => text.trim())?.trim();
+      if (line) {
+        lastLine = line.slice(-240);
+        update({ current: lastLine }, true);
+      }
+    };
+    child.stdout.on('data', tail);
+    child.stderr.on('data', tail);
+    let finished = false;
+    const finish = (patch) => {
+      if (finished) return;
+      finished = true;
+      update(patch);
+    };
+    child.on('error', (error) => finish({
+      state: 'failed', phase: null, error: error.message || '无法启动算法环境安装脚本',
+    }));
+    child.on('close', (code) => finish(code === 0
+      ? { state: 'completed', phase: null, current: null }
+      : { state: 'failed', phase: null, error: `算法环境安装失败（退出码 ${code}）${lastLine ? `：${lastLine}` : ''}` }));
+    return this.runtimeEnvironmentStatus();
   }
 
   #startCleanupRefresh(options) {
