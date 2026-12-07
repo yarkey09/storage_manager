@@ -7,6 +7,18 @@ const execFileAsync = promisify(execFile);
 const CALCULATE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const POLICY_FILE = join(CALCULATE_ROOT, 'ngrok-baidu-callback.yml');
 const DEFAULT_TARGET = 'http://127.0.0.1:4190';
+const NGROK_DOWNLOAD_URL = 'https://ngrok.com/download';
+
+export const NGROK_ERROR_CODES = Object.freeze({
+  NOT_INSTALLED: 'NGROK_NOT_INSTALLED',
+  NOT_AUTHENTICATED: 'NGROK_NOT_AUTHENTICATED',
+  INSTALL_FAILED: 'NGROK_INSTALL_FAILED',
+  TUNNEL_FAILED: 'NGROK_TUNNEL_FAILED',
+});
+
+export function ngrokError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
 
 export async function ngrokAvailable(command = 'ngrok') {
   try {
@@ -14,6 +26,26 @@ export async function ngrokAvailable(command = 'ngrok') {
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function installNgrok() {
+  if (process.platform !== 'darwin') {
+    throw ngrokError(
+      NGROK_ERROR_CODES.INSTALL_FAILED,
+      `自动安装仅支持 macOS，请到 ${NGROK_DOWNLOAD_URL} 手动下载 ngrok`,
+    );
+  }
+  try {
+    await execFileAsync('brew', ['install', 'ngrok'], { timeout: 300_000 });
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw ngrokError(
+        NGROK_ERROR_CODES.INSTALL_FAILED,
+        `未检测到 Homebrew，请先安装 Homebrew，或到 ${NGROK_DOWNLOAD_URL} 手动下载 ngrok`,
+      );
+    }
+    throw ngrokError(NGROK_ERROR_CODES.INSTALL_FAILED, `安装 ngrok 失败：${error.message}`);
   }
 }
 
@@ -51,9 +83,13 @@ export function startNgrokTunnel({
     });
 
     let buffer = '';
+    let stderr = '';
     let settled = false;
     const timer = setTimeout(
-      () => settle(reject, new Error('建立 HTTPS 隧道超时，请确认 ngrok 已登录（ngrok config add-authtoken <token>）')),
+      () => settle(reject, ngrokError(
+        NGROK_ERROR_CODES.TUNNEL_FAILED,
+        `建立 HTTPS 隧道超时，请确认 ngrok 已登录（ngrok config add-authtoken <token>）`,
+      )),
       timeout,
     );
 
@@ -80,9 +116,22 @@ export function startNgrokTunnel({
       const url = publicUrlFromLog(buffer);
       if (url) settle(resolve, { url, stop });
     });
-    child.on('error', (error) => settle(reject, error));
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => settle(reject, ngrokError(NGROK_ERROR_CODES.TUNNEL_FAILED, error.message)));
     child.on('exit', (code) => {
-      if (!settled) settle(reject, new Error(`ngrok 已退出（code ${code}），可能未登录或端口被占用`));
+      if (settled) return;
+      if (/authtoken|authentication|ERR_NGROK_105/i.test(stderr)) {
+        settle(reject, ngrokError(
+          NGROK_ERROR_CODES.NOT_AUTHENTICATED,
+          'ngrok 尚未登录，请先配置 authtoken 后再试',
+        ));
+      } else {
+        settle(reject, ngrokError(
+          NGROK_ERROR_CODES.TUNNEL_FAILED,
+          `ngrok 已退出（code ${code}），可能端口被占用`,
+        ));
+      }
     });
   });
 }

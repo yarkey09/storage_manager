@@ -1,6 +1,6 @@
 import { Cpu, ExternalLink, HardDrive, KeyRound, LoaderCircle, Plus } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { api } from './api';
+import { api, ApiRequestError } from './api';
 import baiduLogo from './assets/baidu-netdisk.png';
 import type { BaiduConnectionEntry, MountedVolume, StorageBinding } from './types';
 import { WorkspaceState } from './workspace-ui';
@@ -11,30 +11,54 @@ const stateLabels = {
 };
 
 const BAIDU_OPEN_PLATFORM_URL = 'https://pan.baidu.com/union/console/applist';
+const NGROK_DOWNLOAD_URL = 'https://ngrok.com/download';
+const NGROK_AUTHTOKEN_URL = 'https://dashboard.ngrok.com/get-started/your-authtoken';
 
 function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
 
-function BaiduCallbackGuide({ error, busy, tunnelError, onStartTunnel }: {
-  error: string;
+function BaiduCallbackGuide({ issue, busy, installBusy, tunnelError, onStartTunnel, onInstall }: {
+  issue: 'missing' | 'unauthenticated' | null;
   busy: boolean;
+  installBusy: boolean;
   tunnelError: string;
   onStartTunnel: () => void;
+  onInstall: () => void;
 }) {
   return (
     <div className="baidu-callback-guide" role="alert">
-      <p className="baidu-callback-guide-error">{error}</p>
       <p className="baidu-callback-guide-intro">
-        连接百度网盘前，需要先建立一条安全通道，让百度网盘能把授权结果送回本机。点下面的按钮即可自动完成：
+        连接百度网盘前，需要先建立一条安全通道，让百度网盘能把授权结果送回本机。
       </p>
-      <div className="baidu-callback-tunnel">
-        <button type="button" className="primary-button" disabled={busy} onClick={onStartTunnel}>
-          {busy ? '正在建立…' : '自动建立安全通道'}
-        </button>
-      </div>
+      {issue === 'missing' ? (
+        <div className="baidu-callback-tunnel">
+          <button type="button" className="primary-button" disabled={installBusy} onClick={onInstall}>
+            {installBusy ? '正在安装 ngrok…' : '自动安装 ngrok'}
+          </button>
+          <a className="ghost-button" href={NGROK_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={16} />手动下载
+          </a>
+        </div>
+      ) : (
+        <div className="baidu-callback-tunnel">
+          <button type="button" className="primary-button" disabled={busy} onClick={onStartTunnel}>
+            {busy ? '正在建立…' : '自动建立安全通道'}
+          </button>
+          {issue === 'unauthenticated' && (
+            <a className="ghost-button" href={NGROK_AUTHTOKEN_URL} target="_blank" rel="noopener noreferrer">
+              <ExternalLink size={16} />获取登录令牌
+            </a>
+          )}
+        </div>
+      )}
+      {issue === 'missing' && (
+        <p className="baidu-callback-tunnel-hint">自动安装需要本机已安装 Homebrew；安装完成后即可建立通道。</p>
+      )}
+      {issue === 'unauthenticated' && (
+        <p className="baidu-callback-tunnel-hint">ngrok 尚未登录：注册并登录后，把 authtoken 填到 ngrok（ngrok config add-authtoken &lt;token&gt;），再点上面的按钮。</p>
+      )}
       {tunnelError && <p className="baidu-callback-guide-error">{tunnelError}</p>}
-      <p className="baidu-callback-tunnel-hint">首次使用需要本机已安装 ngrok；如未安装，请先到 https://ngrok.com 下载安装并登录。</p>
     </div>
   );
 }
@@ -90,6 +114,8 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const [busy, setBusy] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [tunnelError, setTunnelError] = useState('');
+  const [ngrokIssue, setNgrokIssue] = useState<'missing' | 'unauthenticated' | null>(null);
+  const [installBusy, setInstallBusy] = useState(false);
   const [custom, setCustom] = useState(false);
   const [appName, setAppName] = useState('');
   const [appNameEdit, setAppNameEdit] = useState<{ id: string; value: string } | null>(null);
@@ -168,12 +194,29 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const startTunnel = async () => {
     setTunnelBusy(true);
     setTunnelError('');
+    setNgrokIssue(null);
     try {
       setConfig(await api.startBaiduCallbackTunnel());
     } catch (error) {
-      setTunnelError(errorMessage(error, '无法建立 HTTPS 隧道'));
+      const code = error instanceof ApiRequestError ? error.code : undefined;
+      if (code === 'NGROK_NOT_INSTALLED') setNgrokIssue('missing');
+      else if (code === 'NGROK_NOT_AUTHENTICATED') setNgrokIssue('unauthenticated');
+      else setTunnelError(errorMessage(error, '无法建立 HTTPS 隧道'));
     } finally {
       setTunnelBusy(false);
+    }
+  };
+
+  const installTunnel = async () => {
+    setInstallBusy(true);
+    setTunnelError('');
+    try {
+      await api.installBaiduCallbackTunnel();
+      setNgrokIssue(null);
+    } catch (error) {
+      setTunnelError(errorMessage(error, '安装 ngrok 失败'));
+    } finally {
+      setInstallBusy(false);
     }
   };
 
@@ -297,7 +340,14 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
         </header>
         {configError && <WorkspaceState variant="inline" kind="error" title={configError} />}
         {!configError && config?.error && (
-          <BaiduCallbackGuide error={config.error} busy={tunnelBusy} tunnelError={tunnelError} onStartTunnel={() => void startTunnel()} />
+          <BaiduCallbackGuide
+            issue={ngrokIssue}
+            busy={tunnelBusy}
+            installBusy={installBusy}
+            tunnelError={tunnelError}
+            onStartTunnel={() => void startTunnel()}
+            onInstall={() => void installTunnel()}
+          />
         )}
         {!configError && !config?.error && config?.tunnel?.running && config.tunnel.url && (
           <TunnelReady callbackUrl={config.tunnel.url} />

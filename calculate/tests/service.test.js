@@ -3200,6 +3200,21 @@ test('baidu callback tunnel reports when ngrok is missing', async () => {
   });
 });
 
+test('baidu callback tunnel can be installed via the service', async () => {
+  await withService(async ({ repository }) => {
+    let installed = false;
+    const service = new CalculateService(repository, {
+      clipAnalyzer: null,
+      ngrokTunnel: {
+        isAvailable: async () => installed,
+        start: async () => { throw new Error('should not start'); },
+        install: async () => { installed = true; },
+      },
+    });
+    assert.equal((await service.installBaiduCallbackTunnel()).installed, true);
+  });
+});
+
 test('legacy baidu node token migrates to a shared connection record', async () => {
   await withService(async ({ repository, service }) => {
     service.mutateGraph((graph) => graph.addNode({

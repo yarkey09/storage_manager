@@ -25,7 +25,7 @@ import { duplicateRootIdentity, unlinkDuplicateCopy, unlinkLocalFile, verifyDupl
 import { isAppleDoublePath, readAppleDouble } from './system/apple-double.js';
 import { ClipWorkerPool } from './system/clip-worker.js';
 import { folderIdentity, listMountedVolumes } from './system/folder-picker.js';
-import { ngrokAvailable, startNgrokTunnel } from './system/ngrok-tunnel.js';
+import { installNgrok, NGROK_ERROR_CODES, ngrokAvailable, ngrokError, startNgrokTunnel } from './system/ngrok-tunnel.js';
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v']);
@@ -294,6 +294,7 @@ export class CalculateService {
     ngrokTunnel = {
       isAvailable: () => ngrokAvailable(),
       start: () => startNgrokTunnel(),
+      install: () => installNgrok(),
     },
     clipAnalyzer = DEFAULT_CLIP_ANALYZER,
     clipWorkers = new ClipWorkerPool({
@@ -1903,11 +1904,16 @@ export class CalculateService {
   async startBaiduCallbackTunnel() {
     if (this.baiduTunnel?.url) return this.baiduAuthorizationStatus();
     if (!(await this.ngrokTunnel.isAvailable())) {
-      throw new Error('未检测到 ngrok。请先安装（https://ngrok.com/download）并登录：ngrok config add-authtoken <token>');
+      throw ngrokError(NGROK_ERROR_CODES.NOT_INSTALLED, '未检测到 ngrok，请先安装');
     }
     const tunnel = await this.ngrokTunnel.start();
     this.baiduTunnel = tunnel;
     return this.baiduAuthorizationStatus();
+  }
+
+  async installBaiduCallbackTunnel() {
+    await this.ngrokTunnel.install();
+    return { installed: await this.ngrokTunnel.isAvailable() };
   }
 
   stopBaiduCallbackTunnel() {

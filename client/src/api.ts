@@ -48,7 +48,7 @@ export function catalogThumbnailUrl(fileId: string) {
 }
 
 export class ApiRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
   }
 }
@@ -71,7 +71,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ApiRequestError(body.message || `请求失败 (${response.status})`, response.status);
+    throw new ApiRequestError(body.message || `请求失败 (${response.status})`, response.status, body.error);
   }
   return body as T;
 }
@@ -111,6 +111,8 @@ export const api = {
     request<BaiduAuthorizationStatus>('/api/baidu/config'),
   startBaiduCallbackTunnel: () =>
     request<BaiduAuthorizationStatus>('/api/baidu/oauth/tunnel', { method: 'POST' }),
+  installBaiduCallbackTunnel: () =>
+    request<{ installed: boolean }>('/api/baidu/oauth/tunnel/install', { method: 'POST' }),
   deleteBaiduConnection: (id: string) =>
     request<{ deleted: boolean }>(`/api/baidu/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setBaiduConnectionAppName: (id: string, appName: string) =>

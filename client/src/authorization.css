@@ -15,7 +15,7 @@
 .baidu-callback-tunnel-hint { color: var(--muted); font-size: 12px; }
 .baidu-callback-tunnel-label { color: var(--muted); font-size: 12px; }
 .baidu-callback-tunnel-url { display: inline-block; padding: 8px 10px; overflow-wrap: anywhere; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); font-size: 12px; }
-.baidu-callback-guide a.primary-button { text-decoration: none; }
+.baidu-callback-guide a { text-decoration: none; }
 .authorization-list, .authorization-paths { list-style: none; margin: 0; padding: 0; }
 .authorization-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 18px; }
 .authorization-item { display: grid; min-width: 0; gap: 7px; }

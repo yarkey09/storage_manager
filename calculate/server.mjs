@@ -441,6 +441,10 @@ async function handleBaidu(req, res, url) {
     sendJson(res, 200, await service.startBaiduCallbackTunnel());
     return;
   }
+  if (req.method === 'POST' && url.pathname === '/api/baidu/oauth/tunnel/install') {
+    sendJson(res, 200, await service.installBaiduCallbackTunnel());
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/baidu/oauth/callback') {
     try {
       const connection = await service.completeBaiduAuthorization({
@@ -790,7 +794,9 @@ const server = http.createServer(async (req, res) => {
       : error.code === 'PHOTOS_ASSET_NOT_FOUND' ? 404
       : error.code?.startsWith('PHOTOS_') || error.code === 'DUPLICATE_CLEANUP_CONFLICT' ? 409
       : error.code === 'BAIDU_PREVIEW_UNAVAILABLE' ? error.status || 502
-      : error.code === 'CLIP_QUERY_UNAVAILABLE' ? 503 : error instanceof GraphError
+      : error.code === 'CLIP_QUERY_UNAVAILABLE' ? 503
+      : error.code?.startsWith('NGROK_') ? 400
+      : error instanceof GraphError
       ? graphErrorStatus(error)
       : error instanceof HttpError
         ? error.status
