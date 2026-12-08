@@ -15,10 +15,6 @@ from pathlib import Path
 
 from .media import content_id
 
-FFMPEG = shutil.which("ffmpeg")
-FFPROBE = shutil.which("ffprobe")
-
-
 @dataclass(frozen=True)
 class Frame:
     index: int
@@ -26,15 +22,16 @@ class Frame:
     path: Path
 
 
-def require_ffmpeg() -> None:
-    if not FFMPEG or not FFPROBE:
-        raise RuntimeError("未找到 ffmpeg/ffprobe。请安装 ffmpeg，或把视频抽帧放到独立服务。")
+def require_tool(command: str) -> str:
+    executable = shutil.which(command)
+    if not executable:
+        raise RuntimeError(f"未找到 {command}，请到「设置 → 运行时环境」查看安装步骤。")
+    return executable
 
 
 def probe_video(path: str | Path) -> dict:
-    require_ffmpeg()
     command = [
-        FFPROBE,
+        require_tool("ffprobe"),
         "-v",
         "error",
         "-select_streams",
@@ -74,7 +71,7 @@ def extract_frames(
     max_frames: int = 12,
 ) -> tuple[list[Frame], dict]:
     """按 interval_s 均匀抽帧；实际间隔会放大以保证不超过 max_frames。"""
-    require_ffmpeg()
+    ffmpeg = require_tool("ffmpeg")
     info = probe_video(video_path)
     duration = info["duration_s"]
     if duration <= 0:
@@ -85,7 +82,7 @@ def extract_frames(
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
-        FFMPEG,
+        ffmpeg,
         "-hide_banner",
         "-loglevel",
         "error",

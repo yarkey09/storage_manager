@@ -25,6 +25,11 @@
 .runtime-environment-group dl, .runtime-environment-row dd { margin: 0; }
 .runtime-environment-row { display: grid; grid-template-columns: 106px 82px minmax(0, 1fr); align-items: baseline; gap: 8px; padding: 5px 0; font-size: 13px; }
 .runtime-environment-detail { overflow-wrap: anywhere; }
+.runtime-setup { display: grid; gap: 6px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.runtime-setup p { margin: 0; }
+dl + .runtime-setup { margin-top: 8px; }
+.runtime-setup code, .baidu-callback-tunnel-hint code { padding: 1px 4px; border-radius: 3px; background: var(--surface); border: 1px solid var(--line); }
+.baidu-callback-tunnel-hint p { margin: 0 0 8px; }
 @media (max-width: 600px) {
   .runtime-environment-row { grid-template-columns: 1fr auto; }
   .runtime-environment-detail { grid-column: 1 / -1; }

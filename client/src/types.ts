@@ -122,15 +122,19 @@ export interface BackgroundTask {
 
 export interface RuntimeEnvironmentStatus {
   variant: string;
+  platform?: string;
+  customPython?: string | null;
   checking: boolean;
   report: {
     checkedAt: string;
-    checks: Record<RuntimeCheckKey, { state: 'ready' | 'missing' | 'error' | 'skipped'; detail: string }>;
+    checks: Record<RuntimeCheckKey, RuntimeCheck> & Partial<Record<RuntimeSetupCheckKey, RuntimeCheck>>;
   } | null;
   task: BackgroundTask | null;
 }
 
 export type RuntimeCheckKey = 'python' | 'dependencies' | 'vision' | 'text' | 'tokenizer' | 'inference' | 'ffmpeg' | 'ffprobe';
+export type RuntimeSetupCheckKey = 'pythonBootstrap' | 'brew' | 'photosTools';
+export type RuntimeCheck = { state: 'ready' | 'missing' | 'error' | 'skipped'; detail: string };
 
 export interface SyncTask {
   id: string;

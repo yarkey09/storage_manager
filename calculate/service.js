@@ -2448,7 +2448,13 @@ export class CalculateService {
     const saved = index.getNodeDatabase(targetId);
     if (Date.parse(saved.updatedAt) >= openedAt) return;
     if (saved.exists && index.getStateMeta('catalog_scope') === 'direct'
-      && this.#matchesSavedListing(index, targetId, rows, node.type)) return;
+      && this.#matchesSavedListing(index, targetId, rows, node.type)) {
+      if (this.directoryRuns.get(rootId)?.inventoryErrors.has(directory)
+        || this.directorySnapshots.get(rootId)?.inventoryErrors?.[directory]) {
+        this.#applyBrowsedDirectory(rootId, directory, rows);
+      }
+      return;
+    }
 
     let scanId;
     if (this.indexWriters.has(targetId)) update({ phase: '等待保存目录清单' });
@@ -2508,12 +2514,19 @@ export class CalculateService {
     replace(branches);
     if (run) {
       replace(run.branches);
+      const previousError = run.inventoryErrors.get(directory);
       run.inventoryErrors.delete(directory);
+      if (previousError && run.error === previousError) run.error = run.inventoryErrors.values().next().value ?? null;
     }
     const inventoryErrors = { ...snapshot?.inventoryErrors };
+    const previousError = inventoryErrors[directory];
     delete inventoryErrors[directory];
+    const error = previousError && snapshot?.error === previousError
+      ? Object.values(inventoryErrors)[0] ?? null : snapshot?.error ?? null;
     const next = {
-      ...snapshot, state: snapshot?.state ?? 'ready', error: snapshot?.error ?? null, inventoryErrors,
+      ...snapshot,
+      state: previousError && !error && !Object.keys(inventoryErrors).length ? 'ready' : snapshot?.state ?? 'ready',
+      error, inventoryErrors,
       entries: this.#directoryEntries({ branches }),
     };
     this.repository.saveDirectoryTopology(rootId, next);
@@ -3215,6 +3228,8 @@ export class CalculateService {
   runtimeEnvironmentStatus() {
     return {
       variant: CLIP_VARIANT,
+      platform: process.platform,
+      customPython: process.env.VISION_CLIP_PYTHON || null,
       report: this.runtimeEnvironmentReport ?? null,
       checking: Boolean(this.runtimeEnvironmentCheck),
       task: this.clipEnvironmentInstall,
@@ -3224,6 +3239,7 @@ export class CalculateService {
   #checkRuntimeEnvironment() {
     return this.runtimeEnvironmentCheck ??= checkRuntimeEnvironment({
       python: this.clipWorkers.command, cwd: CLIP_ROOT, variant: CLIP_VARIANT,
+      customPython: Boolean(process.env.VISION_CLIP_PYTHON),
     }).then((report) => {
       this.runtimeEnvironmentReport = report;
       return report;
@@ -3243,6 +3259,12 @@ export class CalculateService {
     if (status.checking || ['pending', 'running'].includes(running?.state)) return status;
     const checks = status.report?.checks;
     if (checks?.inference.state === 'ready') return status;
+    if (checks?.pythonBootstrap?.state === 'missing') {
+      throw graphError('PYTHON_SETUP_REQUIRED', '请先安装 Python 3.10 或更新版本，再检查环境');
+    }
+    if (status.customPython && checks && (checks.python.state !== 'ready' || checks.dependencies.state !== 'ready')) {
+      throw graphError('PYTHON_SETUP_REQUIRED', '请先修复指定的 Python 及其依赖，再检查环境');
+    }
     if (!CLIP_MODEL_VARIANTS.has(`chinese-clip-vit-b16-${CLIP_VARIANT}`)) {
       throw graphError('INVALID_CLIP_VARIANT', `不支持模型版本 ${CLIP_VARIANT}，可用版本：int8、fp32`);
     }
@@ -3258,20 +3280,31 @@ export class CalculateService {
     });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    let buffer = '';
     let lastLine = '';
-    const tail = (chunk) => {
-      buffer += chunk;
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      const line = [...lines].reverse().find((text) => text.trim())?.trim();
-      if (line) {
-        lastLine = line.slice(-240);
+    let lastErrorLine = '';
+    const watch = (stream, isError) => {
+      let buffer = '';
+      const report = (lines) => {
+        const marker = 'CUBBY_SETUP_PHASE:';
+        if (!isError) {
+          const phase = lines.findLast((text) => text.startsWith(marker))?.slice(marker.length);
+          if (phase) update({ phase, current: null });
+        }
+        const line = lines.findLast((text) => text.trim() && !text.startsWith(marker))?.trim();
+        if (!line) return;
+        lastLine = line.slice(-500);
+        if (isError) lastErrorLine = lastLine;
         update({ current: lastLine }, true);
-      }
+      };
+      stream.on('data', (chunk) => {
+        const lines = (buffer + chunk).split(/[\r\n]+/);
+        buffer = (lines.pop() ?? '').slice(-500);
+        report(lines);
+      });
+      stream.on('end', () => report([buffer]));
     };
-    child.stdout.on('data', tail);
-    child.stderr.on('data', tail);
+    watch(child.stdout, false);
+    watch(child.stderr, true);
     let finished = false;
     const finish = (patch) => {
       if (finished) return;
@@ -3285,10 +3318,11 @@ export class CalculateService {
       if (finished) return;
       update({ phase: '验证算法环境', current: null });
       const report = await this.#checkRuntimeEnvironment();
-      const failed = Object.entries(report.checks).find(([key, value]) =>
-        !['ffmpeg', 'ffprobe'].includes(key) && value.state !== 'ready');
-      const error = code !== 0 ? `算法环境安装失败（退出码 ${code}）${lastLine ? `：${lastLine}` : ''}`
-        : failed ? `安装后验证未通过：${failed[1].detail}` : null;
+      const failed = ['python', 'dependencies', 'vision', 'text', 'tokenizer', 'inference']
+        .map((key) => report.checks[key]).find((value) => value.state !== 'ready');
+      const cause = lastErrorLine || lastLine;
+      const error = code !== 0 ? `算法环境安装失败（退出码 ${code}）${cause ? `：${cause}` : ''}`
+        : failed ? `安装后验证未通过：${failed.detail}` : null;
       finish({ state: error ? 'failed' : 'completed', phase: null, current: null, error });
     });
     return this.runtimeEnvironmentStatus();

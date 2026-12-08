@@ -2,7 +2,7 @@ import { Cpu, ExternalLink, HardDrive, KeyRound, LoaderCircle, Plus } from 'luci
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiRequestError } from './api';
 import baiduLogo from './assets/baidu-netdisk.png';
-import type { BaiduConnectionEntry, MountedVolume, RuntimeCheckKey, StorageBinding } from './types';
+import type { BaiduConnectionEntry, MountedVolume, RuntimeCheckKey, RuntimeSetupCheckKey, StorageBinding } from './types';
 import { WorkspaceState } from './workspace-ui';
 import './authorization.css';
 
@@ -13,6 +13,10 @@ const stateLabels = {
 const BAIDU_OPEN_PLATFORM_URL = 'https://pan.baidu.com/union/console/applist';
 const NGROK_DOWNLOAD_URL = 'https://ngrok.com/download';
 const NGROK_AUTHTOKEN_URL = 'https://dashboard.ngrok.com/get-started/your-authtoken';
+const HOMEBREW_URL = 'https://brew.sh/';
+const FFMPEG_URL = 'https://ffmpeg.org/download.html';
+const PYTHON_URL = 'https://www.python.org/downloads/';
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const runtimeChecks = [
   { title: '算法环境', items: [
@@ -20,8 +24,9 @@ const runtimeChecks = [
     ['vision', '图像编码模型'], ['text', '文本编码模型'], ['tokenizer', '中文分词器'],
     ['inference', '模型推理'],
   ] },
-  { title: '视频工具', items: [['ffmpeg', 'FFmpeg 抽帧'], ['ffprobe', 'FFprobe 视频信息']] },
-] satisfies { title: string; items: [RuntimeCheckKey, string][] }[];
+  { title: '缩略图与视频分析', items: [['ffmpeg', 'FFmpeg'], ['ffprobe', 'FFprobe']] },
+  { title: 'macOS 系统图库', items: [['photosTools', '开发工具']] },
+] satisfies { title: string; items: [RuntimeCheckKey | RuntimeSetupCheckKey, string][] }[];
 
 const checkLabels = { ready: '可用', missing: '缺失', error: '异常', skipped: '未验证' };
 
@@ -63,9 +68,13 @@ function BaiduCallbackGuide({ issue, busy, installBusy, tunnelError, onStartTunn
           )}
         </div>
       )}
-      {issue === 'missing' && (
-        <p className="baidu-callback-tunnel-hint">自动安装需要本机已安装 Homebrew；安装完成后即可建立通道。</p>
-      )}
+      {issue === 'missing' && <div className="baidu-callback-tunnel-hint">
+        <p>自动安装需要 <a href={HOMEBREW_URL} target="_blank" rel="noreferrer">Homebrew</a>（仅 macOS）。</p>
+        <p>手动下载后，把 ngrok 放到终端的 PATH 中，确认 <code>ngrok version</code> 能运行，再点「我已安装，建立安全通道」。如果刚修改过 PATH，先从该终端重启影格后端。</p>
+        <button type="button" className="secondary-button" disabled={busy || installBusy} onClick={onStartTunnel}>
+          我已安装，建立安全通道
+        </button>
+      </div>}
       {issue === 'unauthenticated' && (
         <p className="baidu-callback-tunnel-hint">ngrok 未通过身份验证。登录 ngrok 获取令牌，在终端运行 <code>ngrok config add-authtoken &lt;token&gt;</code>，再建立安全通道。</p>
       )}
@@ -223,7 +232,11 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
     setInstallBusy(true);
     setTunnelError('');
     try {
-      await api.installBaiduCallbackTunnel();
+      const result = await api.installBaiduCallbackTunnel();
+      if (!result.installed) {
+        setTunnelError('后端仍找不到 ngrok。请在能运行 ngrok version 的终端重启影格后端，再建立安全通道。');
+        return;
+      }
       setNgrokIssue(null);
     } catch (error) {
       setTunnelError(errorMessage(error, '安装 ngrok 失败'));
@@ -324,11 +337,20 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const environmentRunning = Boolean(environmentTask && ['pending', 'running'].includes(environmentTask.state));
   const environmentFailed = Boolean(environmentTask && ['failed', 'interrupted'].includes(environmentTask.state));
   const environmentChecking = checking || (!environmentRunning && Boolean(runtime?.checking));
-  const canInstallEnvironment = environmentReport && environmentReport.checks.inference.state !== 'ready'
-    && (runtime?.variant === 'int8' || runtime?.variant === 'fp32');
+  const checks = environmentReport?.checks;
+  const mac = runtime?.platform === 'darwin';
+  const knownVariant = runtime?.variant === 'int8' || runtime?.variant === 'fp32';
+  const missingBootstrap = checks?.pythonBootstrap?.state === 'missing';
+  const customPython = runtime?.customPython;
+  const customPythonMissing = Boolean(customPython && checks && checks.python.state !== 'ready');
+  const customDependenciesMissing = Boolean(customPython && checks?.python.state === 'ready' && checks.dependencies.state !== 'ready');
+  const needsFfmpeg = checks && (checks.ffmpeg.state !== 'ready' || checks.ffprobe.state !== 'ready');
+  const needsBrew = mac && checks?.brew && checks.brew.state !== 'ready' && (needsFfmpeg || missingBootstrap);
+  const canInstallEnvironment = checks && checks.inference.state !== 'ready' && knownVariant
+    && !missingBootstrap && !customPythonMissing && !customDependenciesMissing;
 
-  return (
-    <div className="ui-workspace authorization-workspace">
+  const storageSettings = (
+    <>
       <section className="ui-surface authorization-section" aria-labelledby="authorization-baidu">
         <header>
           <div className="authorization-heading">
@@ -474,6 +496,11 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
           )}
       </section>
 
+    </>
+  );
+
+  return (
+    <div className="ui-workspace authorization-workspace">
       <section className="ui-surface authorization-section" aria-labelledby="authorization-environment">
         <header>
           <div className="authorization-heading">
@@ -482,7 +509,7 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
               <h2 id="authorization-environment">运行时环境</h2>
               <span>{environmentReport
                 ? `上次检查：${new Date(environmentReport.checkedAt).toLocaleString()}`
-                : '本机算法与媒体分析依赖'}</span>
+                : '媒体预览、智能分类和系统图库所需的工具'}</span>
             </div>
           </div>
           <div className="authorization-actions">
@@ -495,26 +522,38 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
               <button type="button" className="primary-button" disabled={environmentChecking || installing || environmentRunning}
                 onClick={() => void installEnvironment()}>
                 {(installing || environmentRunning) && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
-                {installing || environmentRunning ? '安装中…' : '安装算法环境'}
+                {installing || environmentRunning ? '安装中…' : environmentFailed ? '重试安装算法环境' : '安装算法环境'}
               </button>
             )}
           </div>
         </header>
         {runtimeError && <WorkspaceState variant="inline" kind="error" title={runtimeError} />}
         {environmentRunning && <p className="runtime-environment-message" role="status">
-          {environmentTask?.current || environmentTask?.phase || '正在安装…'}
+          {environmentTask?.phase || '正在安装…'}
         </p>}
-        {environmentFailed && environmentReport?.checks.inference.state !== 'ready' && environmentTask?.error
-          && <p className="authorization-error runtime-environment-message">{environmentTask.error}</p>}
-        {!environmentReport && !environmentRunning && !environmentChecking && !runtimeError
-          && <p className="runtime-environment-message">尚未检查</p>}
-        {environmentReport && runtimeChecks.map(({ title, items }, index) => (
+        {!environmentRunning && environmentTask?.state === 'completed' && checks?.inference.state === 'ready'
+          && <p className="runtime-environment-message" role="status">算法环境安装完成，图像与中文文本推理均已验证。</p>}
+        {environmentFailed && checks?.inference.state !== 'ready' && environmentTask?.error
+          && <p className="authorization-error runtime-environment-message" role="alert">{environmentTask.error}</p>}
+        {!environmentReport && !environmentRunning && !runtimeError && <p className="runtime-environment-message" role="status">
+          {environmentChecking ? '正在检查工具、模型文件和推理。' : '首次使用请点击「检查环境」，页面会列出缺少的工具和安装步骤。仅浏览本地目录可以先跳过。'}
+        </p>}
+        {checks && needsBrew && <div className="runtime-environment-group runtime-setup">
+          <h3>安装 Python 或 FFmpeg 前：准备 Homebrew</h3>
+          {checks.photosTools?.state === 'missing' && <p>如果还未安装 Apple 开发工具，先运行 <code>xcode-select --install</code>，待系统安装完成后继续。</p>}
+          <p>{checks.brew?.detail}。在终端运行 <code>brew --version</code>；如果也找不到 brew，请按
+            {' '}<a href={HOMEBREW_URL} target="_blank" rel="noreferrer">Homebrew 官网</a>安装，并执行安装器最后显示的「Next steps」以设置 PATH。</p>
+          <p>如果终端已能运行 brew，从该终端重新运行 <code>npm run start:calculate</code>（先停止旧后端），再点「检查环境」。</p>
+        </div>}
+        {checks && runtimeChecks.filter(({ items }) => items.some(([key]) => checks[key])).map(({ title, items }, index) => (
           <div className="runtime-environment-group" key={title}>
             <h3>{title}{index === 0 && <span>Chinese-CLIP ViT-B/16 · {runtime?.variant}</span>}</h3>
             <dl>
               {items.map(([key, label]) => {
-                const { state, detail } = environmentReport.checks[key];
-                const filesOnly = ['vision', 'text', 'tokenizer'].includes(key) && environmentReport.checks.inference.state !== 'ready';
+                const check = checks[key];
+                if (!check) return null;
+                const { state, detail } = check;
+                const filesOnly = ['vision', 'text', 'tokenizer'].includes(key) && checks.inference.state !== 'ready';
                 return (
                   <div className="runtime-environment-row" key={key}>
                     <dt>{label}</dt>
@@ -526,10 +565,34 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
                 );
               })}
             </dl>
+            {index === 0 && checks.inference.state !== 'ready' && <div className="runtime-setup">
+              {!knownVariant ? <p>当前模型版本不受支持。把后端的 <code>VISION_CLIP_VARIANT</code> 改为 <code>int8</code> 或 <code>fp32</code>，重启后端再检查。</p>
+                : missingBootstrap ? <p>先安装 Python 3.10 或更新版本（推荐 3.12）。
+                  {mac ? <>在终端运行 <code>brew install python@3.12</code>。</>
+                    : <>从 <a href={PYTHON_URL} target="_blank" rel="noreferrer">Python 官网</a>安装，确保终端可以运行 <code>python3</code>。</>}
+                  {' '}装好后点「检查环境」，再点「安装算法环境」。如果仍找不到 Python，从能运行该 Python 的终端重启后端。</p>
+                : customPythonMissing ? <p>后端指定了 <code>{customPython}</code>。将 <code>VISION_CLIP_PYTHON</code> 指向可用的 Python 3.10 或更新版本，或取消该变量以使用影格自带的虚拟环境，重启后端后再检查。</p>
+                : customDependenciesMissing && customPython ? <p>影格不会修改你指定的 Python。请在仓库根目录运行
+                  {' '}<code>{shellQuote(customPython)} -m pip install -r algo/vision_clip/requirements.txt</code>，然后重新检查。也可取消 <code>VISION_CLIP_PYTHON</code> 并重启后端，改用影格自带的虚拟环境。</p>
+                : <p>{checks.pythonBootstrap?.detail && `${checks.pythonBootstrap.detail}。`}点击上方「{environmentFailed ? '重试安装算法环境' : '安装算法环境'}」准备依赖和模型。下载需要联网，安装完成后会自动验证。</p>}
+            </div>}
+            {title === '缩略图与视频分析' && needsFfmpeg && <div className="runtime-setup">
+              <p>{mac ? <>在终端运行 <code>brew install ffmpeg</code>，一次安装 FFmpeg 和 FFprobe。</>
+                : <>请从 <a href={FFMPEG_URL} target="_blank" rel="noreferrer">FFmpeg 官网</a>安装 FFmpeg，将 FFmpeg 和 FFprobe 加入 PATH。</>}
+                {' '}安装后点「检查环境」。如果终端能运行 <code>ffmpeg -version</code> 但后端仍找不到，请从该终端重启后端再检查。</p>
+            </div>}
+            {title === 'macOS 系统图库' && checks.photosTools?.state !== 'ready' && <div className="runtime-setup">
+              <p>在终端运行 <code>xcode-select --install</code>，按 macOS 弹窗完成安装，再点「检查环境」。
+                已装完整 Xcode 时，可在「Xcode → 设置 → Locations」选中 Command Line Tools 后重查。</p>
+            </div>}
+            {title === 'macOS 系统图库' && checks.photosTools?.state === 'ready' && <div className="runtime-setup">
+              <p>在「新建存储节点 → 系统图库」按 macOS 提示授权照片访问。</p>
+            </div>}
           </div>
         ))}
       </section>
 
+      {storageSettings}
       <dialog ref={dialogRef} className="authorization-dialog" aria-labelledby="authorization-confirm-title"
         onClose={() => setConfirmation(null)}>
         {confirmation && (

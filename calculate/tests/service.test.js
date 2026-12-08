@@ -2184,6 +2184,64 @@ test('Baidu directory discovery follows all root pages and retains a known branc
   });
 });
 
+test('refreshing an unchanged Baidu directory clears its inventory error without replacing the saved scan', async () => {
+  await withService(async ({ repository }) => {
+    const folder = '/photos/album';
+    const photo = `${folder}/photo.jpg`;
+    let offline = false;
+    const service = new CalculateService(repository, {
+      automaticInventory: true,
+      baiduProviderFactory: ({ rootPath }) => ({
+        status: async () => ({ state: 'authorized', root: rootPath }),
+        list: async (dir) => {
+          if (offline && dir === folder) throw new Error('网络不可用，任务保留');
+          return { dir, root: rootPath, hasMore: false, list: dir === '/photos'
+            ? [{ path: folder, server_filename: 'album', isdir: 1 }]
+            : [{ path: photo, server_filename: 'photo.jpg', isdir: 0, size: 10, md5: 'saved-md5', fs_id: 123 }] };
+        },
+        stat: async () => { throw Object.assign(new Error('不存在'), { code: 'BAIDU_NOT_FOUND' }); },
+      }),
+    });
+    try {
+      repository.createBaiduConnection({
+        id: 'auth', name: 'Cloud', config: { token: { access_token: 'test', authorized_paths: ['/photos'] } },
+      });
+      service.mutateGraph((graph) => graph.addNode({ id: 'cloud', type: 'baidu', name: 'Cloud' }));
+      service.setNodeConfig('cloud', { connectionId: 'auth', rootPath: '/photos' });
+      await service.startDirectoryDiscovery('cloud');
+      const child = service.directoryTopologies().cloud.entries.find(({ path }) => path === 'album');
+      const saved = await service.getNodeContentIndex(child.id, [photo]);
+      assert.equal(saved.summary.fingerprintedFiles, 1);
+
+      offline = true;
+      await service.startDirectoryDiscovery('cloud');
+      assert.match(service.directoryTopologies().cloud.inventoryErrors.album, /网络不可用/);
+      const browse = () => service.listNodeContentPage(child.id, null, { start: 0, limit: 10, saveInventory: true });
+      const cached = await browse();
+      assert.equal(cached.cached, true);
+      assert.equal(cached.entries.length, 1);
+      assert.match(service.directoryTopologies().cloud.inventoryErrors.album, /网络不可用/);
+
+      offline = false;
+      const { inventoryTaskId } = await browse();
+      let task;
+      for (let i = 0; i < 100; i++) {
+        task = service.listBackgroundTasks().tasks.find(({ id }) => id === inventoryTaskId);
+        if (['completed', 'failed'].includes(task?.state)) break;
+        await delay(10);
+      }
+      assert.equal(task?.state, 'completed', task?.error);
+      assert.equal((await service.getNodeContentIndex(child.id, [photo])).scanId, saved.scanId);
+      const tree = service.directoryTopologies().cloud;
+      assert.deepEqual(tree.inventoryErrors, {});
+      assert.equal(tree.error, null);
+      assert.equal(tree.state, 'ready');
+    } finally {
+      service.closeNodeIndexes();
+    }
+  });
+});
+
 test('baidu connection owns tokens and nodes select authorized_paths explicitly', async () => {
   await withService(async ({ repository }) => {
     const calls = [];

@@ -237,6 +237,14 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
     if (task.state === 'completed' || task.state === 'draft' || task.state === 'cancelled') continue;
     if (task.type === 'media_analysis' && media.kind === 'saved' && media.analyzed >= media.mediaCount
       && task.state !== 'running' && task.state !== 'pending') continue;
+    if (isInventoryTask(task) && ['failed', 'partial', 'interrupted'].includes(task.state)) {
+      if (inventory.error) continue;
+      if (media.kind === 'saved') {
+        outstanding.push({ tone: 'partial', text: '使用已保存清单',
+          detail: [task.state === 'interrupted' ? '上次刷新已中断' : '上次刷新未完成', task.error].filter(Boolean).join('：') });
+        continue;
+      }
+    }
     const name = task.mediaType === 'image' ? '分析图片（CLIP 与标签）'
       : task.mediaType === 'video' ? '分析视频（CLIP 与标签）'
         : isInventoryTask(task) ? inventoryName : taskTitles[task.type];
@@ -252,7 +260,9 @@ function cardTaskStatus(tasks: BackgroundTask[], inventory: ReturnType<typeof in
   if (!inventoryTracked && inventory.tone) {
     const suffix = inventory.tone === 'running' ? '执行中' : inventory.tone === 'pending' ? '等待中' : '失败';
     const name = media.kind === 'listed' && inventory.tone === 'pending' ? '保存清单' : inventoryName;
-    outstanding.push({ tone: inventory.tone, text: `${name} · ${suffix}`, detail: inventory.error || inventory.text });
+    outstanding.push({ tone: inventory.usingSaved ? 'partial' : inventory.tone,
+      text: inventory.usingSaved ? '使用已保存清单' : `${name} · ${suffix}`,
+      detail: inventory.usingSaved ? [inventory.detail, inventory.error].filter(Boolean).join('：') : inventory.error || inventory.text });
   }
   const priority = { failed: 0, partial: 1, running: 2, pending: 3, completed: 4, idle: 5 };
   outstanding.sort((a, b) => priority[a.tone] - priority[b.tone]);
@@ -330,12 +340,16 @@ const inventoryPhaseLabels = {
 };
 
 function inventoryActivity(tree?: DirectoryTopology, path?: string, hasStats = false, hasListing = false, photos = false): {
-  text?: string; detail?: string; error?: string | null; waiting?: boolean; tone?: 'pending' | 'running' | 'failed';
+  text?: string; detail?: string; error?: string | null; waiting?: boolean; usingSaved?: boolean; tone?: 'pending' | 'running' | 'failed';
 } {
   if (!tree) return {};
   const progress = tree.inventoryProgress;
   const step = progress?.publishStep || (progress ? inventoryPhaseLabels[progress.phase] : '');
-  const error = path === undefined ? tree.error || tree.inventoryErrors?.[''] : tree.inventoryErrors?.[path];
+  const ownError = tree.inventoryErrors?.[path ?? ''];
+  const error = path === undefined ? ownError || tree.error : ownError;
+  const failedRefresh = (message: string, cause: string) => hasStats
+    ? { text: '使用已保存清单', detail: '上次刷新未完成', error: cause, usingSaved: true, tone: 'failed' as const }
+    : { text: message, error: cause, tone: 'failed' as const };
   if (photos) {
     if (tree.state === 'running') {
       const saving = progress?.phase === 'saving';
@@ -344,16 +358,16 @@ function inventoryActivity(tree?: DirectoryTopology, path?: string, hasStats = f
         detail: saving ? `已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个文件` : undefined,
       };
     }
-    return error ? { text: '图库清单读取失败', error, tone: 'failed' } : {};
+    return error ? failedRefresh('图库清单读取失败', error) : {};
   }
   if (path !== undefined) {
-    if (error) return { text: '清单读取失败', error, tone: 'failed' };
     const activity = progress?.activeDirectories ? progress.activeDirectories[path]
       : progress?.path === path && !['queued', 'checking'].includes(progress.phase) ? progress : undefined;
     if (tree.state === 'running' && activity) {
       return { text: inventoryPhaseLabels[activity.phase], tone: 'running',
         detail: `已读取 ${activity.listedFiles.toLocaleString('zh-CN')} 个直属文件` };
     }
+    if (error) return failedRefresh('清单读取失败', error);
     if (tree.state === 'running' && !hasStats) return { text: hasListing ? '清单未保存' : '等待目录统计', tone: 'pending' };
     return {};
   }
@@ -365,6 +379,7 @@ function inventoryActivity(tree?: DirectoryTopology, path?: string, hasStats = f
     return { text: `${step} · ${counts}${failed ? ` · ${failed} 个失败` : ''}`, tone: progress.phase === 'queued' ? 'pending' : 'running',
       detail: active ? `${progress.path || '根目录'} · 已读取 ${progress.listedFiles.toLocaleString('zh-CN')} 个直属文件` : undefined, waiting: true };
   }
+  if (ownError || (error && !failed)) return failedRefresh('目录清单读取失败', ownError || error!);
   if (error || failed) return { text: failed ? `${failed} 个目录读取失败` : '目录清单读取失败', error, tone: 'failed' };
   if (progress && tree.state === 'ready') return { text: `目录清单已完成 · ${progress.completed.toLocaleString('zh-CN')} 个目录` };
   return {};
@@ -512,11 +527,11 @@ function directoryStatus(root: GraphNode, entry: DirectoryEntry, tree: Directory
   const inherited = statuses[root.id];
   const own = statuses[entry.id];
   const error = tree.inventoryErrors?.[entry.path];
-  const state = own?.state ?? (error ? 'error' : root.enabled ? inherited?.state : undefined);
+  const state = own?.state ?? (error && !entry.indexStats ? 'error' : root.enabled ? inherited?.state : undefined);
   if (!state) return undefined;
   return { ...(own ?? inherited), id: entry.id, type: root.type, role: entry.role ?? root.role,
     name: entry.label ?? entry.name, root: entry.location, state, indexStats: entry.indexStats ?? own?.indexStats,
-    error: own?.error ?? error ?? inherited?.error };
+    error: own?.error ?? (!entry.indexStats ? error : undefined) ?? inherited?.error };
 }
 
 const NODE_LIST_PAGE_SIZE = 50;
@@ -990,9 +1005,11 @@ function App() {
   const selectedNode = graph.nodes.find((node) => node.id === selectedNodeId) || null;
   const selectedDirectoryId = selectedDirectory?.entry.id;
   const selectedTree = directoryTopologies[selectedNode?.id ?? selectedDirectory?.node.id ?? ''];
-  const selectedIndexStats = selectedNode ? selectedTree?.rootIndexStats : selectedDirectory?.entry.indexStats;
+  const selectedStatusId = selectedNode?.id ?? selectedDirectoryId ?? '';
+  const selectedIndexStats = (selectedNode ? selectedTree?.rootIndexStats : selectedDirectory?.entry.indexStats)
+    ?? statuses[selectedStatusId]?.indexStats;
   const selectedInventory = inventoryActivity(selectedTree, selectedDirectory?.entry.path, Boolean(selectedIndexStats),
-    Boolean(listingStats[selectedNode?.id ?? selectedDirectory?.entry.id ?? '']));
+    Boolean(listingStats[selectedStatusId]), selectedNode?.type === 'photos');
   const selectedPublish = backgroundTasks?.find((task) => task.type === 'publish'
     && task.nodeId === (selectedNode?.id ?? selectedDirectoryId));
   const inventoryTaskVersion = backgroundTasks?.filter((task) => isInventoryTask(task) && task.state === 'completed')
@@ -1130,7 +1147,7 @@ function App() {
     const tree = directoryTopologies[root.id];
     const stats = (entry ? entry.indexStats : tree?.rootIndexStats) ?? statuses[id]?.indexStats;
     const listing = listingStats[id];
-    const inventory = inventoryActivity(tree, entry?.path, Boolean(entry && stats), Boolean(entry && listing), root.type === 'photos');
+    const inventory = inventoryActivity(tree, entry?.path, Boolean(stats), Boolean(listing), root.type === 'photos');
     return cardTaskStatus(tasksByNode.get(id) ?? [], inventory, {
       enabled: root.enabled && entry?.enabled !== false,
       known: taskStatusKnown,
@@ -1196,8 +1213,8 @@ function App() {
       .sort((a, b) => Number(Boolean(b.stored)) - Number(Boolean(a.stored)) || a.target.y - b.target.y);
     for (const { node, target } of cards) {
       const tree = Object.hasOwn(directoryTopologies, node.id) ? directoryTopologies[node.id] : undefined;
-      const inventory = inventoryActivity(tree, undefined, false, false, node.type === 'photos');
       const rootStats = tree?.rootIndexStats ?? statuses[node.id]?.indexStats;
+      const inventory = inventoryActivity(tree, undefined, Boolean(rootStats), Boolean(listingStats[node.id]), node.type === 'photos');
       const branches = new Map<string, DirectoryEntry[]>();
       for (const entry of tree?.entries ?? []) {
         if (!branches.has(entry.parentPath)) branches.set(entry.parentPath, []);
@@ -2453,7 +2470,7 @@ function NodeInspector({
               <RefreshCw size={15} className={panelLoading ? 'spin' : ''} />
             </button>
           </div>
-          {inventory.text && <div className="index-analysis" role={inventory.error ? 'alert' : 'status'}>
+          {!browsingChild && inventory.text && <div className="index-analysis" role={inventory.error && !inventory.usingSaved ? 'alert' : 'status'}>
             <strong>{inventory.text}</strong>
             {inventory.detail && <small>{inventory.detail}</small>}
             {inventory.error && <small>{inventory.error}</small>}
@@ -2580,7 +2597,7 @@ function NodeInspector({
               )}
             </div>
           )}
-          {content?.cached && (
+          {content?.cached && (browsingChild || !inventory.usingSaved) && (
             <div className="panel-message is-cached"><AlertCircle size={17} /><span>正在查看本机保存的文件清单。{status?.error ? ` ${status.error}。` : ' 暂时无法读取实时目录。'}</span></div>
           )}
           {panelError && (
