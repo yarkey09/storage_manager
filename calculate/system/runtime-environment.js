@@ -49,7 +49,7 @@ async function checkPythonBootstrap(cwd) {
     if (result === 'venv') return { state: 'ready', detail: '可使用影格已有的 Python 环境' };
     if (result.startsWith('system:')) return { state: 'ready', detail: `可用 ${result.slice(7)} 创建影格的 Python 环境` };
     if (result === 'uv') return { state: 'ready', detail: '安装时可通过 uv 下载 Python 3.12' };
-    return { state: 'missing', detail: '未找到 Python 3.10 或更新版本，也未找到 uv' };
+    return { state: 'missing', detail: '未找到 Python 3.10–3.13（推荐 3.12），也未找到 uv' };
   } catch (error) {
     return failedCommand(error, '找不到 bash', '无法检查 Python 安装条件');
   }

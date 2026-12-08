@@ -1,5 +1,7 @@
 # vision_clip 独立验证模块依赖；不影响仓库根 package.json
-onnxruntime>=1.20
+# 1.19.2 is the newest baseline with macOS 11+ universal wheels.
+# pip may select newer builds when the current macOS version and CPU support them.
+onnxruntime>=1.19.2
 numpy>=1.26
 pillow>=10
 huggingface_hub>=0.26

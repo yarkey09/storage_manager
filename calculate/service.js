@@ -3260,7 +3260,7 @@ export class CalculateService {
     const checks = status.report?.checks;
     if (checks?.inference.state === 'ready') return status;
     if (checks?.pythonBootstrap?.state === 'missing') {
-      throw graphError('PYTHON_SETUP_REQUIRED', '请先安装 Python 3.10 或更新版本，再检查环境');
+      throw graphError('PYTHON_SETUP_REQUIRED', '请先安装 Python 3.10–3.13（推荐 3.12），再检查环境');
     }
     if (status.customPython && checks && (checks.python.state !== 'ready' || checks.dependencies.state !== 'ready')) {
       throw graphError('PYTHON_SETUP_REQUIRED', '请先修复指定的 Python 及其依赖，再检查环境');

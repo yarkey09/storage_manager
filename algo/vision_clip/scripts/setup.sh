@@ -15,14 +15,14 @@ if [ "${1:-}" = "--runtime" ]; then
   fi
 fi
 
-# onnxruntime>=1.20 要求 Python 3.10+。
+# Keep Python within the versions covered by ONNX Runtime across Intel and Apple Silicon Macs.
 require_python() {
-  "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
+  "$1" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info < (3, 14) else 1)' 2>/dev/null
 }
 
 find_python() {
   local candidate executable
-  for candidate in python3.12 python3.11 python3.10 python3; do
+  for candidate in python3.12 python3.13 python3.11 python3.10 python3; do
     executable=$(command -v "$candidate") || continue
     # On a clean Mac /usr/bin/python3 may be an installer shim, not Python.
     if [[ "$OSTYPE" == darwin* && "$executable" == /usr/bin/python3 ]] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
@@ -70,7 +70,7 @@ if ! require_python .venv/bin/python; then
     PYTHON=$(find_python) || PYTHON=""
   fi
   if [ -z "$PYTHON" ] && ! command -v uv >/dev/null 2>&1; then
-    echo "需要 Python 3.10 或更新版本。macOS 可运行 brew install python@3.12。" >&2
+    echo "需要 Python 3.10–3.13（推荐 3.12）。macOS 可运行 brew install python@3.12。" >&2
     exit 1
   fi
 fi

@@ -567,11 +567,11 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
             </dl>
             {index === 0 && checks.inference.state !== 'ready' && <div className="runtime-setup">
               {!knownVariant ? <p>当前模型版本不受支持。把后端的 <code>VISION_CLIP_VARIANT</code> 改为 <code>int8</code> 或 <code>fp32</code>，重启后端再检查。</p>
-                : missingBootstrap ? <p>先安装 Python 3.10 或更新版本（推荐 3.12）。
+                : missingBootstrap ? <p>先安装 Python 3.10–3.13（推荐 3.12，不要使用 3.14）。
                   {mac ? <>在终端运行 <code>brew install python@3.12</code>。</>
                     : <>从 <a href={PYTHON_URL} target="_blank" rel="noreferrer">Python 官网</a>安装，确保终端可以运行 <code>python3</code>。</>}
                   {' '}装好后点「检查环境」，再点「安装算法环境」。如果仍找不到 Python，从能运行该 Python 的终端重启后端。</p>
-                : customPythonMissing ? <p>后端指定了 <code>{customPython}</code>。将 <code>VISION_CLIP_PYTHON</code> 指向可用的 Python 3.10 或更新版本，或取消该变量以使用影格自带的虚拟环境，重启后端后再检查。</p>
+                : customPythonMissing ? <p>后端指定了 <code>{customPython}</code>。将 <code>VISION_CLIP_PYTHON</code> 指向 Python 3.10–3.13（推荐 3.12），或取消该变量以使用影格自带的虚拟环境，重启后端后再检查。</p>
                 : customDependenciesMissing && customPython ? <p>影格不会修改你指定的 Python。请在仓库根目录运行
                   {' '}<code>{shellQuote(customPython)} -m pip install -r algo/vision_clip/requirements.txt</code>，然后重新检查。也可取消 <code>VISION_CLIP_PYTHON</code> 并重启后端，改用影格自带的虚拟环境。</p>
                 : <p>{checks.pythonBootstrap?.detail && `${checks.pythonBootstrap.detail}。`}点击上方「{environmentFailed ? '重试安装算法环境' : '安装算法环境'}」准备依赖和模型。下载需要联网，安装完成后会自动验证。</p>}

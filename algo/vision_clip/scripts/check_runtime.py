@@ -20,9 +20,10 @@ def check(variant):
     def record(key, state, detail):
         checks[key] = {"state": state, "detail": detail}
 
-    python_ok = sys.version_info >= (3, 10)
+    python_ok = (3, 10) <= sys.version_info < (3, 14)
+    python_requirement = "需要 Python 3.10–3.13（推荐 3.12）"
     record("python", "ready" if python_ok else "error",
-           f"{platform.python_version()} · {sys.executable}" + ("" if python_ok else "（需要 3.10 或更新版本）"))
+           f"{platform.python_version()} · {sys.executable}" + ("" if python_ok else f"（{python_requirement}）"))
     dependencies = ("onnxruntime", "numpy", "PIL", "tokenizers", "huggingface_hub", "onnx", "psutil")
     versions, problems = {}, []
     if python_ok:
@@ -40,7 +41,7 @@ def check(variant):
             except Exception as exc:
                 problems.append(f"视觉模块：{exc}")
     record("dependencies", "skipped" if not python_ok else "error" if problems else "ready",
-           "需要 Python 3.10 或更新版本" if not python_ok else "；".join(problems) if problems else
+           python_requirement if not python_ok else "；".join(problems) if problems else
            " · ".join(f"{'Pillow' if name == 'PIL' else name} {versions[name]}"
                       for name in ("onnxruntime", "numpy", "PIL", "tokenizers")))
 
