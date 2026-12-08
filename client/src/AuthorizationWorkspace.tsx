@@ -554,11 +554,16 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
                 if (!check) return null;
                 const { state, detail } = check;
                 const filesOnly = ['vision', 'text', 'tokenizer'].includes(key) && checks.inference.state !== 'ready';
+                const awaitingInstall = key === 'python' && state === 'missing'
+                  && !customPython && checks.pythonBootstrap?.state === 'ready';
+                const stateLabel = awaitingInstall ? '待安装'
+                  : state === 'ready' && filesOnly ? '文件可读' : checkLabels[state];
                 return (
                   <div className="runtime-environment-row" key={key}>
                     <dt>{label}</dt>
-                    <dd><span className="status-chip" data-tone={state === 'ready' ? (filesOnly ? undefined : 'success') : state === 'skipped' ? undefined : 'error'}>
-                      <i />{state === 'ready' && filesOnly ? '文件可读' : checkLabels[state]}
+                    <dd><span className="status-chip" data-tone={state === 'ready' ? (filesOnly ? undefined : 'success')
+                      : state === 'skipped' || awaitingInstall ? undefined : 'error'}>
+                      <i />{stateLabel}
                     </span></dd>
                     <dd className="runtime-environment-detail">{detail}</dd>
                   </div>

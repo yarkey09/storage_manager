@@ -76,6 +76,10 @@ export async function checkRuntimeEnvironment({ python, cwd, variant, customPyth
     algorithm(), checkTool('ffmpeg'), checkTool('ffprobe'),
     !customPython && checkPythonBootstrap(cwd), mac && checkBrew(), mac && checkPhotosTools(),
   ]);
+  if (!customPython && clip.python.state === 'missing' && pythonBootstrap?.state === 'ready') {
+    clip.python = { state: 'missing', detail: `影格算法环境尚未安装；${pythonBootstrap.detail}` };
+    clip.dependencies = { state: 'skipped', detail: '安装算法环境时会自动配置' };
+  }
   return {
     checkedAt: new Date().toISOString(),
     checks: { ...clip, ffmpeg, ffprobe, ...(pythonBootstrap && { pythonBootstrap }), ...(mac && { brew, photosTools }) },
