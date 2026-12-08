@@ -105,6 +105,8 @@ export const api = {
     request<{ supported: boolean; volumes: MountedVolume[] }>('/api/system/volumes'),
   runtimeEnvironmentStatus: () =>
     request<RuntimeEnvironmentStatus>('/api/system/runtime-environment'),
+  checkRuntimeEnvironment: () =>
+    request<RuntimeEnvironmentStatus>('/api/system/runtime-environment/check', { method: 'POST' }),
   installRuntimeEnvironment: () =>
     request<RuntimeEnvironmentStatus>('/api/system/runtime-environment/install', { method: 'POST' }),
   baiduAuthorizationStatus: () =>

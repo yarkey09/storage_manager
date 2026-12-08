@@ -24,6 +24,7 @@ import { CalculateRepository } from './state/repository.js';
 import { duplicateRootIdentity, unlinkDuplicateCopy, unlinkLocalFile, verifyDuplicateFile, verifyLocalFile } from './system/duplicate-file.js';
 import { isAppleDoublePath, readAppleDouble } from './system/apple-double.js';
 import { ClipWorkerPool } from './system/clip-worker.js';
+import { checkRuntimeEnvironment } from './system/runtime-environment.js';
 import { folderIdentity, listMountedVolumes } from './system/folder-picker.js';
 import { installNgrok, NGROK_ERROR_CODES, ngrokAvailable, ngrokError, startNgrokTunnel } from './system/ngrok-tunnel.js';
 
@@ -3212,33 +3213,49 @@ export class CalculateService {
   }
 
   runtimeEnvironmentStatus() {
-    const python = this.clipWorkers.command;
-    const pythonInstalled = existsSync(python);
-    const variant = CLIP_VARIANT;
-    const modelDir = join(CLIP_ROOT, 'models', 'chinese-clip-vit-b16');
-    const modelInstalled = existsSync(join(modelDir, 'onnx', `vision_model_${variant}.onnx`))
-      && existsSync(join(modelDir, 'onnx', `text_model_${variant}.onnx`));
     return {
-      clip: {
-        installed: pythonInstalled && modelInstalled,
-        python: pythonInstalled ? python : null,
-        variant,
-      },
+      variant: CLIP_VARIANT,
+      report: this.runtimeEnvironmentReport ?? null,
+      checking: Boolean(this.runtimeEnvironmentCheck),
       task: this.clipEnvironmentInstall,
     };
   }
 
+  #checkRuntimeEnvironment() {
+    return this.runtimeEnvironmentCheck ??= checkRuntimeEnvironment({
+      python: this.clipWorkers.command, cwd: CLIP_ROOT, variant: CLIP_VARIANT,
+    }).then((report) => {
+      this.runtimeEnvironmentReport = report;
+      return report;
+    }).finally(() => { this.runtimeEnvironmentCheck = null; });
+  }
+
+  async runRuntimeEnvironmentCheck() {
+    if (!['pending', 'running'].includes(this.clipEnvironmentInstall?.state)) {
+      await this.#checkRuntimeEnvironment();
+    }
+    return this.runtimeEnvironmentStatus();
+  }
+
   installClipEnvironment() {
     const status = this.runtimeEnvironmentStatus();
-    if (status.clip.installed) return status;
     const running = this.clipEnvironmentInstall;
-    if (running && ['pending', 'running'].includes(running.state)) return status;
+    if (status.checking || ['pending', 'running'].includes(running?.state)) return status;
+    const checks = status.report?.checks;
+    if (checks?.inference.state === 'ready') return status;
+    if (!CLIP_MODEL_VARIANTS.has(`chinese-clip-vit-b16-${CLIP_VARIANT}`)) {
+      throw graphError('INVALID_CLIP_VARIANT', `不支持模型版本 ${CLIP_VARIANT}，可用版本：int8、fp32`);
+    }
     const update = this.#beginBackgroundTask('environment', null, { phase: '初始化算法环境' });
     update({ state: 'running', current: null });
     const task = this.backgroundTasks.get(update.id);
     this.clipEnvironmentInstall = task;
+    this.runtimeEnvironmentReport = null;
     const setup = join(CLIP_ROOT, 'scripts', 'setup.sh');
-    const child = spawn('bash', [setup], { cwd: CLIP_ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+    const repairModel = checks && ['vision', 'text', 'tokenizer', 'inference'].some((key) => checks[key].state === 'error');
+    const child = spawn('bash', [setup, '--runtime', CLIP_VARIANT, ...(repairModel ? ['--force-model'] : [])], {
+      cwd: CLIP_ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     let buffer = '';
@@ -3264,9 +3281,16 @@ export class CalculateService {
     child.on('error', (error) => finish({
       state: 'failed', phase: null, error: error.message || '无法启动算法环境安装脚本',
     }));
-    child.on('close', (code) => finish(code === 0
-      ? { state: 'completed', phase: null, current: null }
-      : { state: 'failed', phase: null, error: `算法环境安装失败（退出码 ${code}）${lastLine ? `：${lastLine}` : ''}` }));
+    child.on('close', async (code) => {
+      if (finished) return;
+      update({ phase: '验证算法环境', current: null });
+      const report = await this.#checkRuntimeEnvironment();
+      const failed = Object.entries(report.checks).find(([key, value]) =>
+        !['ffmpeg', 'ffprobe'].includes(key) && value.state !== 'ready');
+      const error = code !== 0 ? `算法环境安装失败（退出码 ${code}）${lastLine ? `：${lastLine}` : ''}`
+        : failed ? `安装后验证未通过：${failed[1].detail}` : null;
+      finish({ state: error ? 'failed' : 'completed', phase: null, current: null, error });
+    });
     return this.runtimeEnvironmentStatus();
   }
 

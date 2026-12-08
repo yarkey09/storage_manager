@@ -3,43 +3,69 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# 设置页只准备正在使用的模型，不下载演示素材。
+runtime_variant=""
+model_options=()
+if [ "${1:-}" = "--runtime" ]; then
+  runtime_variant="${2:-}"
+  case "$runtime_variant" in int8|fp32) ;; *) echo "不支持模型版本：$runtime_variant" >&2; exit 2 ;; esac
+  model_options=(--variants "$runtime_variant")
+  if [ "${3:-}" = "--force-model" ]; then
+    model_options+=(--force)
+  fi
+fi
+
 # onnxruntime>=1.20 要求 Python 3.10+。
 require_python() {
   "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
 }
 
 # 旧环境若由更老版本 Python 创建，先重建，避免 onnxruntime 安装失败。
-if [ -f .venv/bin/python ] && ! .venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+if [ -n "$runtime_variant" ] && [ -n "${VISION_CLIP_PYTHON:-}" ]; then
+  # 使用后端指定的解释器下载模型，不修改用户自己的 Python 环境。
+  if ! require_python "$VISION_CLIP_PYTHON" || ! "$VISION_CLIP_PYTHON" -c 'import vision_clip.cli, psutil'; then
+    echo "请先为指定的 Python（$VISION_CLIP_PYTHON）安装 requirements.txt 中的依赖" >&2
+    exit 2
+  fi
+  "$VISION_CLIP_PYTHON" scripts/fetch_model.py "${model_options[@]}"
+  exit 0
+fi
+
+if { [ -e .venv/bin/python ] || [ -L .venv/bin/python ]; } && ! require_python .venv/bin/python; then
   echo "检测到旧版本 Python 环境，正在重建 .venv…"
   rm -rf .venv
 fi
 
 if command -v uv >/dev/null 2>&1; then
-  uv venv .venv --python 3.12
+  if ! require_python .venv/bin/python; then
+    uv venv --allow-existing .venv --python 3.12
+  fi
   uv pip install --python .venv/bin/python -r requirements.txt
 else
-  PYTHON="${VISION_CLIP_PYTHON:-}"
-  if [ -n "$PYTHON" ] && ! require_python "$PYTHON"; then
-    echo "VISION_CLIP_PYTHON 指定的 Python 版本过低（需要 3.10+）：$("$PYTHON" --version 2>&1)" >&2
-    exit 2
+  if ! require_python .venv/bin/python; then
+    PYTHON="${VISION_CLIP_PYTHON:-}"
+    if [ -z "$PYTHON" ]; then
+      for candidate in python3.12 python3.11 python3.10; do
+        if command -v "$candidate" >/dev/null 2>&1 && require_python "$candidate"; then
+          PYTHON="$candidate"
+          break
+        fi
+      done
+    fi
+    PYTHON="${PYTHON:-python3}"
+    if ! require_python "$PYTHON"; then
+      echo "需要 Python 3.10 或更新版本（当前：$("$PYTHON" --version 2>&1)）。macOS 可运行 brew install python@3.12。" >&2
+      exit 1
+    fi
+    "$PYTHON" -m venv .venv
   fi
-  if [ -z "$PYTHON" ]; then
-    for candidate in python3.12 python3.11 python3.10; do
-      if command -v "$candidate" >/dev/null 2>&1 && require_python "$candidate"; then
-        PYTHON="$candidate"
-        break
-      fi
-    done
-  fi
-  [ -z "$PYTHON" ] && PYTHON="python3"
-  if ! require_python "$PYTHON"; then
-    echo "需要 Python 3.10+（onnxruntime>=1.20 不支持更旧版本），当前：$("$PYTHON" --version 2>&1)" >&2
-    echo "请先安装 Python 3.12（brew install python@3.12）或安装 uv，然后重新运行本脚本。" >&2
-    exit 1
-  fi
-  "$PYTHON" -m venv .venv
   .venv/bin/python -m pip install --upgrade pip
   .venv/bin/python -m pip install -r requirements.txt
+fi
+
+if [ -n "$runtime_variant" ]; then
+  .venv/bin/python scripts/fetch_model.py "${model_options[@]}"
+  exit 0
 fi
 
 .venv/bin/python scripts/fetch_model.py

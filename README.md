@@ -37,6 +37,7 @@ npm run start:client
 「[授权](http://127.0.0.1:4192/#authorization)」集中管理百度网盘的目录授权，也可查看 macOS 已挂载的存储卷、关联节点，或从挂载卷新建节点。新建百度网盘节点时，直接选择已授权的连接和目录。
 
 - 本地图片和视频缩略图需要 `ffmpeg` 在 `PATH` 中。媒体分析和自然语言搜索还需按 [视觉模块文档](algo/vision_clip/README.md) 初始化 Python 环境及模型。
+- 在「设置 → 运行时环境」点击「检查环境」，可验证后端实际使用的 Python、依赖、Chinese-CLIP 权重与分词器，并试跑图像和文字编码。FFmpeg 和 FFprobe 单独显示结果。检查不会读取用户媒体或下载模型。
 - 百度网盘需要配置目录级 OAuth，见 [Calculate 文档](calculate/README.md#百度目录授权配置)。
 
 节点配置和授权凭据保存在 `calculate/.data/`，节点的文件清单、MD5 指纹、CLIP 向量与媒体标签保存在节点目录的 `.cubby/` 或本机缓存。这些本机数据与模型权重不会随仓库分发。

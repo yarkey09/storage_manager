@@ -121,9 +121,16 @@ export interface BackgroundTask {
 }
 
 export interface RuntimeEnvironmentStatus {
-  clip: { installed: boolean; python: string | null; variant: string };
+  variant: string;
+  checking: boolean;
+  report: {
+    checkedAt: string;
+    checks: Record<RuntimeCheckKey, { state: 'ready' | 'missing' | 'error' | 'skipped'; detail: string }>;
+  } | null;
   task: BackgroundTask | null;
 }
+
+export type RuntimeCheckKey = 'python' | 'dependencies' | 'vision' | 'text' | 'tokenizer' | 'inference' | 'ffmpeg' | 'ffprobe';
 
 export interface SyncTask {
   id: string;

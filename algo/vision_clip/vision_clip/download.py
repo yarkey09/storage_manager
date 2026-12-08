@@ -37,7 +37,7 @@ def ensure_common_files(force: bool = False) -> None:
     for filename in COMMON_FILES:
         target = MODEL_DIR / filename
         if force or not target.exists():
-            hf_hub_download(repo_id=ONNX_REPO, filename=filename, local_dir=MODEL_DIR)
+            hf_hub_download(repo_id=ONNX_REPO, filename=filename, local_dir=MODEL_DIR, force_download=force)
 
 
 def ensure_variant(variant: str, force: bool = False, keep_full: bool = False) -> dict:
@@ -46,11 +46,10 @@ def ensure_variant(variant: str, force: bool = False, keep_full: bool = False) -
     vision_path, text_path = variant_paths(variant)
     if vision_path.exists() and text_path.exists() and not force:
         return {"variant": variant, "split": True, "downloaded": False}
-    ensure_common_files(force=force)
     full_path = MODEL_DIR / FULL_FILES[variant]
     if force or not full_path.exists():
         hf_hub_download(
-            repo_id=ONNX_REPO, filename=FULL_FILES[variant], local_dir=MODEL_DIR
+            repo_id=ONNX_REPO, filename=FULL_FILES[variant], local_dir=MODEL_DIR, force_download=force,
         )
     extract_model(
         str(full_path), str(vision_path), ["pixel_values"], ["image_embeds"]

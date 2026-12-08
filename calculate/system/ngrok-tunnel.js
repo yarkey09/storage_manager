@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
+import { delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +14,7 @@ const NGROK_DOWNLOAD_URL = 'https://ngrok.com/download';
 export const NGROK_ERROR_CODES = Object.freeze({
   NOT_INSTALLED: 'NGROK_NOT_INSTALLED',
   NOT_AUTHENTICATED: 'NGROK_NOT_AUTHENTICATED',
+  UPDATE_REQUIRED: 'NGROK_UPDATE_REQUIRED',
   INSTALL_FAILED: 'NGROK_INSTALL_FAILED',
   TUNNEL_FAILED: 'NGROK_TUNNEL_FAILED',
 });
@@ -20,9 +23,30 @@ export function ngrokError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+async function resolveNgrokCommand(command) {
+  if (command !== 'ngrok' || process.platform === 'win32') return command;
+
+  for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
+    const candidate = resolve(CALCULATE_ROOT, directory, command);
+    try {
+      // Homebrew repoints this link on upgrade. Resolve it again for every launch.
+      const executable = await realpath(candidate);
+      if (!(await stat(executable)).isFile()) continue;
+      await access(executable, constants.X_OK);
+      return executable;
+    } catch {
+      // Continue searching PATH.
+    }
+  }
+  return command;
+}
+
 export async function ngrokAvailable(command = 'ngrok') {
   try {
-    await execFileAsync(command, ['version'], { timeout: 10_000 });
+    await execFileAsync(await resolveNgrokCommand(command), ['version'], {
+      cwd: CALCULATE_ROOT,
+      timeout: 10_000,
+    });
     return true;
   } catch {
     return false;
@@ -55,7 +79,7 @@ function publicUrlFromLog(buffer) {
     if (!trimmed) continue;
     try {
       const entry = JSON.parse(trimmed);
-      const url = entry?.obj?.url;
+      const url = entry?.url ?? entry?.obj?.url;
       if (typeof url === 'string' && url.startsWith('https://')) return url;
     } catch {
       const match = trimmed.match(/"url"\s*:\s*"(https:\/\/[^"]+)"/);
@@ -65,13 +89,14 @@ function publicUrlFromLog(buffer) {
   return null;
 }
 
-export function startNgrokTunnel({
+export async function startNgrokTunnel({
   command = 'ngrok',
   target = DEFAULT_TARGET,
   timeout = 30_000,
 } = {}) {
+  const executable = await resolveNgrokCommand(command);
   return new Promise((resolve, reject) => {
-    const child = spawn(command, [
+    const child = spawn(executable, [
       'http', target,
       '--traffic-policy-file', POLICY_FILE,
       '--inspect=false',
@@ -85,13 +110,13 @@ export function startNgrokTunnel({
     let buffer = '';
     let stderr = '';
     let settled = false;
-    const timer = setTimeout(
-      () => settle(reject, ngrokError(
+    const timer = setTimeout(() => {
+      stop();
+      settle(reject, ngrokError(
         NGROK_ERROR_CODES.TUNNEL_FAILED,
-        `建立 HTTPS 隧道超时，请确认 ngrok 已登录（ngrok config add-authtoken <token>）`,
-      )),
-      timeout,
-    );
+        '建立 HTTPS 隧道超时，请检查网络连接后重试',
+      ));
+    }, timeout);
 
     const stop = () => {
       if (child.pid) {
@@ -112,24 +137,36 @@ export function startNgrokTunnel({
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
+      if (settled) return;
       buffer += chunk;
       const url = publicUrlFromLog(buffer);
       if (url) settle(resolve, { url, stop });
     });
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stderr.on('data', (chunk) => { if (!settled) stderr += chunk; });
     child.on('error', (error) => settle(reject, ngrokError(NGROK_ERROR_CODES.TUNNEL_FAILED, error.message)));
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       if (settled) return;
-      if (/authtoken|authentication|ERR_NGROK_105/i.test(stderr)) {
+      const diagnostics = `${stderr}\n${buffer}`;
+      if (/\bERR_NGROK_121\b/.test(diagnostics)) {
+        const current = stderr.match(/ngrok-agent version "([\d.]+)"/i)?.[1];
+        const minimum = stderr.match(/minimum supported agent version[^"\r\n]*"([\d.]+)"/i)?.[1];
+        const versions = current && minimum ? `（当前 ${current}，至少需要 ${minimum}）` : '';
+        const command = process.platform === 'darwin' ? 'brew upgrade --cask ngrok' : 'ngrok update';
+        settle(reject, ngrokError(
+          NGROK_ERROR_CODES.UPDATE_REQUIRED,
+          `ngrok 版本过旧${versions}，请运行 ${command}，再建立安全通道`,
+        ));
+      } else if (/\bERR_NGROK_(?:105|106|107|4018)\b/.test(diagnostics)) {
         settle(reject, ngrokError(
           NGROK_ERROR_CODES.NOT_AUTHENTICATED,
-          'ngrok 尚未登录，请先配置 authtoken 后再试',
+          'ngrok 未通过身份验证，请检查登录令牌',
         ));
       } else {
+        const reason = diagnostics.match(/\bERR_NGROK_\d+\b/)?.[0] ?? `退出码 ${code}`;
         settle(reject, ngrokError(
           NGROK_ERROR_CODES.TUNNEL_FAILED,
-          `ngrok 已退出（code ${code}），可能端口被占用`,
+          `ngrok 未能建立安全通道（${reason}）`,
         ));
       }
     });

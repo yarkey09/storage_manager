@@ -17,6 +17,18 @@
 .baidu-callback-tunnel-url { display: inline-block; padding: 8px 10px; overflow-wrap: anywhere; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); font-size: 12px; }
 .baidu-callback-guide a { text-decoration: none; }
 .authorization-list, .authorization-paths { list-style: none; margin: 0; padding: 0; }
+.runtime-environment-message { margin: 0; padding: 12px 18px; border-top: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
+.runtime-environment-message:not(.authorization-error) { color: var(--muted); }
+.runtime-environment-group { border-top: 1px solid var(--line); padding: 12px 18px; }
+.runtime-environment-group h3 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin: 0 0 7px; font-size: 14px; }
+.runtime-environment-group h3 span, .runtime-environment-detail { color: var(--muted); font-size: 12px; font-weight: 400; }
+.runtime-environment-group dl, .runtime-environment-row dd { margin: 0; }
+.runtime-environment-row { display: grid; grid-template-columns: 106px 82px minmax(0, 1fr); align-items: baseline; gap: 8px; padding: 5px 0; font-size: 13px; }
+.runtime-environment-detail { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .runtime-environment-row { grid-template-columns: 1fr auto; }
+  .runtime-environment-detail { grid-column: 1 / -1; }
+}
 .authorization-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 18px; }
 .authorization-item { display: grid; min-width: 0; gap: 7px; }
 .authorization-item-title, .authorization-nodes, .authorization-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

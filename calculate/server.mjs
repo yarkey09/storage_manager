@@ -634,6 +634,10 @@ async function handleDomain(req, res, url) {
     sendJson(res, 200, service.runtimeEnvironmentStatus());
     return;
   }
+  if (url.pathname === '/api/system/runtime-environment/check' && req.method === 'POST') {
+    sendJson(res, 200, await service.runRuntimeEnvironmentCheck());
+    return;
+  }
   if (url.pathname === '/api/system/runtime-environment/install' && req.method === 'POST') {
     sendJson(res, 202, service.installClipEnvironment());
     return;

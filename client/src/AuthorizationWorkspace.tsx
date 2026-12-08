@@ -2,7 +2,7 @@ import { Cpu, ExternalLink, HardDrive, KeyRound, LoaderCircle, Plus } from 'luci
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiRequestError } from './api';
 import baiduLogo from './assets/baidu-netdisk.png';
-import type { BaiduConnectionEntry, MountedVolume, StorageBinding } from './types';
+import type { BaiduConnectionEntry, MountedVolume, RuntimeCheckKey, StorageBinding } from './types';
 import { WorkspaceState } from './workspace-ui';
 import './authorization.css';
 
@@ -13,6 +13,17 @@ const stateLabels = {
 const BAIDU_OPEN_PLATFORM_URL = 'https://pan.baidu.com/union/console/applist';
 const NGROK_DOWNLOAD_URL = 'https://ngrok.com/download';
 const NGROK_AUTHTOKEN_URL = 'https://dashboard.ngrok.com/get-started/your-authtoken';
+
+const runtimeChecks = [
+  { title: '算法环境', items: [
+    ['python', 'Python'], ['dependencies', 'Python 依赖'],
+    ['vision', '图像编码模型'], ['text', '文本编码模型'], ['tokenizer', '中文分词器'],
+    ['inference', '模型推理'],
+  ] },
+  { title: '视频工具', items: [['ffmpeg', 'FFmpeg 抽帧'], ['ffprobe', 'FFprobe 视频信息']] },
+] satisfies { title: string; items: [RuntimeCheckKey, string][] }[];
+
+const checkLabels = { ready: '可用', missing: '缺失', error: '异常', skipped: '未验证' };
 
 function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
@@ -56,7 +67,7 @@ function BaiduCallbackGuide({ issue, busy, installBusy, tunnelError, onStartTunn
         <p className="baidu-callback-tunnel-hint">自动安装需要本机已安装 Homebrew；安装完成后即可建立通道。</p>
       )}
       {issue === 'unauthenticated' && (
-        <p className="baidu-callback-tunnel-hint">ngrok 尚未登录：注册并登录后，把 authtoken 填到 ngrok（ngrok config add-authtoken &lt;token&gt;），再点上面的按钮。</p>
+        <p className="baidu-callback-tunnel-hint">ngrok 未通过身份验证。登录 ngrok 获取令牌，在终端运行 <code>ngrok config add-authtoken &lt;token&gt;</code>，再建立安全通道。</p>
       )}
       {tunnelError && <p className="baidu-callback-guide-error">{tunnelError}</p>}
     </div>
@@ -126,6 +137,7 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [runtime, setRuntime] = useState<Awaited<ReturnType<typeof api.runtimeEnvironmentStatus>> | null>(null);
   const [runtimeError, setRuntimeError] = useState('');
+  const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [environmentTick, setEnvironmentTick] = useState(0);
 
@@ -142,7 +154,7 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
         if (!active) return;
         setRuntime(value);
         setRuntimeError('');
-        if (value.task && ['pending', 'running'].includes(value.task.state)) {
+        if (value.checking || (value.task && ['pending', 'running'].includes(value.task.state))) {
           timeout = window.setTimeout(() => void load(), 1_500);
         }
       } catch (error) {
@@ -233,6 +245,19 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
     }
   };
 
+  const checkEnvironment = async () => {
+    setChecking(true);
+    setRuntimeError('');
+    try {
+      setRuntime(await api.checkRuntimeEnvironment());
+      setEnvironmentTick((value) => value + 1);
+    } catch (error) {
+      setRuntimeError(errorMessage(error, '无法检查运行时环境'));
+    } finally {
+      setChecking(false);
+    }
+  };
+
   const authorize = async (connection?: BaiduConnectionEntry) => {
     const tab = window.open('about:blank', '_blank');
     if (tab) tab.opener = null;
@@ -294,12 +319,13 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
   const readyToAuthorize = Boolean(config?.callbackOrigin
     && (custom ? appName.trim() && appKey.trim() && secretKey.trim() : config.configured));
   const canAuthorize = readyToAuthorize && !busy;
-  const clip = runtime?.clip ?? null;
+  const environmentReport = runtime?.report ?? null;
   const environmentTask = runtime?.task ?? null;
   const environmentRunning = Boolean(environmentTask && ['pending', 'running'].includes(environmentTask.state));
   const environmentFailed = Boolean(environmentTask && ['failed', 'interrupted'].includes(environmentTask.state));
-  const environmentTone = clip?.installed ? 'success' : environmentFailed ? 'error' : undefined;
-  const environmentLabel = clip?.installed ? '已安装' : environmentRunning ? '安装中' : environmentFailed ? '安装失败' : '未安装';
+  const environmentChecking = checking || (!environmentRunning && Boolean(runtime?.checking));
+  const canInstallEnvironment = environmentReport && environmentReport.checks.inference.state !== 'ready'
+    && (runtime?.variant === 'int8' || runtime?.variant === 'fp32');
 
   return (
     <div className="ui-workspace authorization-workspace">
@@ -452,35 +478,56 @@ export function AuthorizationWorkspace({ refreshVersion, onViewNode, onUseVolume
         <header>
           <div className="authorization-heading">
             <span className="authorization-disk-icon"><Cpu size={23} /></span>
-            <div><h2 id="authorization-environment">运行时环境</h2><span>本机算法与媒体分析依赖</span></div>
+            <div>
+              <h2 id="authorization-environment">运行时环境</h2>
+              <span>{environmentReport
+                ? `上次检查：${new Date(environmentReport.checkedAt).toLocaleString()}`
+                : '本机算法与媒体分析依赖'}</span>
+            </div>
+          </div>
+          <div className="authorization-actions">
+            <button type="button" className="secondary-button" disabled={environmentChecking || installing || environmentRunning}
+              onClick={() => void checkEnvironment()}>
+              {environmentChecking && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+              {environmentChecking ? '检查中…' : '检查环境'}
+            </button>
+            {(canInstallEnvironment || installing || environmentRunning) && (
+              <button type="button" className="primary-button" disabled={environmentChecking || installing || environmentRunning}
+                onClick={() => void installEnvironment()}>
+                {(installing || environmentRunning) && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+                {installing || environmentRunning ? '安装中…' : '安装算法环境'}
+              </button>
+            )}
           </div>
         </header>
-        {runtimeError ? <WorkspaceState variant="inline" kind="error" title={runtimeError} />
-          : !runtime ? <WorkspaceState variant="inline" kind="loading" title="正在读取运行环境…" />
-          : (
-            <ul className="authorization-list">
-              <li>
-                <div className="authorization-item">
-                  <div className="authorization-item-title">
-                    <strong>算法环境（Chinese-CLIP）</strong>
-                    <span className="status-chip" data-tone={environmentTone}><i />{environmentLabel}</span>
+        {runtimeError && <WorkspaceState variant="inline" kind="error" title={runtimeError} />}
+        {environmentRunning && <p className="runtime-environment-message" role="status">
+          {environmentTask?.current || environmentTask?.phase || '正在安装…'}
+        </p>}
+        {environmentFailed && environmentReport?.checks.inference.state !== 'ready' && environmentTask?.error
+          && <p className="authorization-error runtime-environment-message">{environmentTask.error}</p>}
+        {!environmentReport && !environmentRunning && !environmentChecking && !runtimeError
+          && <p className="runtime-environment-message">尚未检查</p>}
+        {environmentReport && runtimeChecks.map(({ title, items }, index) => (
+          <div className="runtime-environment-group" key={title}>
+            <h3>{title}{index === 0 && <span>Chinese-CLIP ViT-B/16 · {runtime?.variant}</span>}</h3>
+            <dl>
+              {items.map(([key, label]) => {
+                const { state, detail } = environmentReport.checks[key];
+                const filesOnly = ['vision', 'text', 'tokenizer'].includes(key) && environmentReport.checks.inference.state !== 'ready';
+                return (
+                  <div className="runtime-environment-row" key={key}>
+                    <dt>{label}</dt>
+                    <dd><span className="status-chip" data-tone={state === 'ready' ? (filesOnly ? undefined : 'success') : state === 'skipped' ? undefined : 'error'}>
+                      <i />{state === 'ready' && filesOnly ? '文件可读' : checkLabels[state]}
+                    </span></dd>
+                    <dd className="runtime-environment-detail">{detail}</dd>
                   </div>
-                  {clip?.installed
-                    ? <code>{clip.python} · {clip.variant}</code>
-                    : <p className="authorization-error">用于图片与视频的智能分类和语义搜索。安装会初始化本机 Python 环境，并下载 Chinese-CLIP 模型（约 200 MB）。</p>}
-                  {environmentRunning && <div className="authorization-app-meta">{environmentTask?.current || environmentTask?.phase || '正在安装…'}</div>}
-                  {environmentFailed && environmentTask?.error && <p className="authorization-error">{environmentTask.error}</p>}
-                </div>
-                {!clip?.installed && (
-                  <button type="button" className="primary-button" disabled={installing || environmentRunning}
-                    onClick={() => void installEnvironment()}>
-                    {environmentRunning && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
-                    {environmentRunning ? '安装中…' : '安装算法环境'}
-                  </button>
-                )}
-              </li>
-            </ul>
-          )}
+                );
+              })}
+            </dl>
+          </div>
+        ))}
       </section>
 
       <dialog ref={dialogRef} className="authorization-dialog" aria-labelledby="authorization-confirm-title"
